@@ -19,6 +19,57 @@ const AI_ENDPOINT = `${SUPABASE_URL}/functions/v1/ai`;
 const AI_HEADERS = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${SUPABASE_ANON_KEY}`, 'apikey': SUPABASE_ANON_KEY };
 
 // ─────────────────────────────────────────
+//  LOCAL NOTIFICATIONS (native app only — safe no-ops on the plain website)
+//  Needs `npm install @capacitor/local-notifications` + `npx cap sync` once
+//  native projects exist (see DEPLOYMENT.md). Used globally via
+//  Capacitor.Plugins, same pattern as the ShareReceiver plugin — no bundler
+//  or import statement needed, matching this file's no-build-step design.
+// ─────────────────────────────────────────
+function notificationsAvailable() {
+  return !!(window.Capacitor?.isNativePlatform?.() && window.Capacitor.Plugins?.LocalNotifications);
+}
+// Stable 32-bit int id from a uuid string — LocalNotifications needs a number,
+// our records use uuids; this makes schedule/cancel always agree on the id.
+function notifIdFrom(uuid) {
+  let h = 0;
+  for (let i = 0; i < uuid.length; i++) { h = (h * 31 + uuid.charCodeAt(i)) | 0; }
+  return Math.abs(h) || 1;
+}
+let notifPermissionAsked = false;
+async function ensureNotifPermission() {
+  if (!notificationsAvailable() || notifPermissionAsked) return;
+  notifPermissionAsked = true;
+  try { await window.Capacitor.Plugins.LocalNotifications.requestPermissions(); } catch (e) {}
+}
+async function scheduleFollowupNotification(f) {
+  if (!notificationsAvailable() || !f.dueDate) return;
+  await ensureNotifPermission();
+  const at = new Date(f.dueDate + 'T09:00:00');
+  if (at < new Date()) return; // don't schedule for a date already past
+  try {
+    await window.Capacitor.Plugins.LocalNotifications.schedule({ notifications: [{
+      id: notifIdFrom(f.id), title: 'HealthHub reminder', body: f.title, schedule: { at },
+    }] });
+  } catch (e) {}
+}
+async function scheduleMedicineNotification(med) {
+  if (!notificationsAvailable()) return;
+  await ensureNotifPermission();
+  // V1 default: one daily reminder at 9am. Refining to the medicine's actual
+  // timing (morning/night/with food) is a reasonable follow-up once this is live.
+  try {
+    await window.Capacitor.Plugins.LocalNotifications.schedule({ notifications: [{
+      id: notifIdFrom(med.id), title: 'Medicine time', body: `${med.name}${med.dose ? ' · ' + med.dose : ''}`,
+      schedule: { on: { hour: 9, minute: 0 }, repeats: true, allowWhileIdle: true },
+    }] });
+  } catch (e) {}
+}
+async function cancelNotification(id) {
+  if (!notificationsAvailable()) return;
+  try { await window.Capacitor.Plugins.LocalNotifications.cancel({ notifications: [{ id: notifIdFrom(id) }] }); } catch (e) {}
+}
+
+// ─────────────────────────────────────────
 //  GLOBAL STATE
 // ─────────────────────────────────────────
 let state = {
@@ -52,7 +103,7 @@ let state = {
   allFollowups: [],           // family-wide follow-ups (dated next-actions)
   allMedicines: [],           // family-wide medicines
   allDoctors: [],             // family-wide doctors directory
-  homeInsights: null,         // { content: {weeklyTip, members:[{mid,note,precautions}]}, generatedAt }
+  homeInsights: null,         // { content: {members:[{mid,note,precautions}]}, generatedAt }
   homeGenerating: false,
   medicineEditor: null,       // add/edit medicine modal
   doctorEditor: null,         // add/edit doctor modal
@@ -2940,23 +2991,27 @@ function renderHome() {
     </div>`;
   }).join('');
 
+  // Family-wide flag count (real data, not decorative) — members with any
+  // currently out-of-range lab value on file.
+  const flaggedCount = members.filter(mem => content?.members?.find(x => x.mid === mem.id)?.precautions?.length).length;
+
   return `<div class="fade-in max-w-2xl">
-    <!-- Weekly tip banner (illustration-style, not a photo) -->
-    <div class="rounded-2xl p-5 mb-4 relative overflow-hidden" style="background:linear-gradient(135deg,${C.teal}15,${C.violet}12)">
-      <div class="flex items-start gap-3">
-        <div class="w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0" style="background:${C.teal}">${iconHtml('sparkles',20,'text-white')}</div>
-        <div class="flex-1 min-w-0">
-          <div class="flex items-center gap-2">
-            <p class="text-xs font-black uppercase tracking-wide" style="color:${C.teal}">Tip of the week</p>
-            ${state.homeGenerating?badgeHtml('Updating…','bg-white/60 text-stone-500'):''}
-          </div>
-          <p class="font-bold text-stone-900 mt-0.5">${content?.weeklyTip?.title ? esc(content.weeklyTip.title) : (state.homeGenerating ? "Putting together your family's weekly update…" : 'Tap refresh to generate your first weekly update')}</p>
-          ${content?.weeklyTip?.text ? `<p class="text-sm text-stone-600 mt-1">${esc(content.weeklyTip.text)}</p>` : ''}
-        </div>
-      </div>
-      <div class="flex items-center justify-between mt-3 pt-3 border-t border-stone-900/5">
-        <p class="text-xs text-stone-400">${insights ? `Updated ${staleDays===0?'today':staleDays===1?'yesterday':staleDays+' days ago'}` : 'Not generated yet'}</p>
-        <button data-action="refresh-home" ${state.homeGenerating?'disabled':''} class="flex items-center gap-1.5 text-xs font-bold hover:underline disabled:opacity-50" style="color:${C.teal}">${iconHtml('refresh-cw',12,state.homeGenerating?'animate-spin':'')} Refresh</button>
+    <!-- At-a-glance strip: replaces the old generic "Tip of the week" banner —
+         every number here is real and tappable, nothing decorative. -->
+    <div class="rounded-2xl p-4 mb-4 flex items-stretch gap-3" style="background:linear-gradient(135deg,${C.teal}12,${C.violet}0d)">
+      <button data-action="goto" data-page="upcoming" class="flex-1 text-left p-2.5 rounded-xl hover:bg-white/50 transition-colors">
+        <p class="text-2xl font-black ${dueCount?'text-rose-500':'text-stone-800'}">${dueCount}</p>
+        <p class="text-xs font-semibold text-stone-500">Due soon</p>
+      </button>
+      <div class="w-px bg-stone-900/10"></div>
+      <button data-action="goto" data-page="trends" class="flex-1 text-left p-2.5 rounded-xl hover:bg-white/50 transition-colors">
+        <p class="text-2xl font-black ${flaggedCount?'text-amber-600':'text-stone-800'}">${flaggedCount}</p>
+        <p class="text-xs font-semibold text-stone-500">${flaggedCount===1?'Person':'People'} with a flagged value</p>
+      </button>
+      <div class="w-px bg-stone-900/10"></div>
+      <div class="flex-1 p-2.5">
+        <p class="text-xs text-stone-400">${insights ? `Insights updated ${staleDays===0?'today':staleDays===1?'yesterday':staleDays+' days ago'}` : 'Not generated yet'}</p>
+        <button data-action="refresh-home" ${state.homeGenerating?'disabled':''} class="flex items-center gap-1.5 text-xs font-bold hover:underline disabled:opacity-50 mt-1" style="color:${C.teal}">${iconHtml('refresh-cw',12,state.homeGenerating?'animate-spin':'')} ${state.homeGenerating?'Updating…':'Refresh'}</button>
       </div>
     </div>
 
@@ -2999,10 +3054,8 @@ async function generateHomeInsights() {
 - "note": one warm, encouraging sentence that still deals honestly with their real situation — acknowledge what's stable or going well if anything is, but do NOT minimize, soften, or omit any real flagged issue. Positive tone, complete substance — never positive by leaving something out.
 - "precautions": a COMPLETE list covering every recently-flagged value listed for this person (do not skip any), phrased constructively (e.g. "GGT and ALT are still elevated — worth a follow-up liver panel" rather than an alarming tone), plus 1-2 general preventive additions (yoga/walking/diet pattern, or a specific test) appropriate to their age/conditions. Never invent conditions they don't have. Never give drug names, dosages, or diagnoses.
 
-Also write ONE shared "weeklyTip": {"title": short catchy title, "text": one practical, general wellness tip (1-2 sentences) suitable for the whole family, India-appropriate (diet, movement, sleep, seasonal, or preventive-care awareness). Vary the theme each time — do not always pick the same topic.
-
 Respond with ONLY this JSON, no markdown, no commentary:
-{"weeklyTip":{"title":"","text":""},"members":[{"mid":"...","note":"...","precautions":["...","..."]}]}
+{"members":[{"mid":"...","note":"...","precautions":["...","..."]}]}
 
 Family:
 ${JSON.stringify(members, null, 0)}`;
@@ -4008,11 +4061,13 @@ async function handleSaveMedicine() {
   if (!name) { showToast('Please enter a medicine name'); return; }
   const patch = { name, dose: val('dose'), freq: val('freq'), timing: val('timing'), purpose: val('purpose') };
   try {
+    let savedId = ed.id;
     if (ed.id) await db.updateMedicine(ed.id, patch);
-    else await db.addMedicine(state.session.user.id, { ...patch, mid: ed.mid });
+    else savedId = (await db.addMedicine(state.session.user.id, { ...patch, mid: ed.mid })).id;
     await loadFamilyData();
     setState({ medicineEditor: null });
     showToast(ed.id ? 'Medicine updated ✓' : 'Medicine added ✓');
+    if (savedId) scheduleMedicineNotification({ id: savedId, name, dose: patch.dose });
   } catch (e) { showToast('Could not save — try again'); }
 }
 async function handleDeleteMedicine(id) {
@@ -4022,6 +4077,7 @@ async function handleDeleteMedicine(id) {
     await loadFamilyData();
     setState({ medicineEditor: null });
     showToast('Medicine deleted');
+    cancelNotification(id);
   } catch (e) { showToast('Could not delete — try again'); }
 }
 
@@ -4062,14 +4118,16 @@ async function handleSaveFollowup() {
   if (!mid) { showToast('Please pick a person'); return; }
   setState({ followupSaving: true });
   try {
+    let savedId = ed.id;
     if (ed.id) {
       await db.updateFollowup(ed.id, { title, kind: val('kind'), dueDate: dueDate || null, notes: (val('notes') || '').trim() });
     } else {
-      await db.addFollowup(state.session.user.id, { mid, title, kind: val('kind') || 'review', dueDate: dueDate || null, dateSource: 'explicit', notes: (val('notes') || '').trim() });
+      savedId = (await db.addFollowup(state.session.user.id, { mid, title, kind: val('kind') || 'review', dueDate: dueDate || null, dateSource: 'explicit', notes: (val('notes') || '').trim() })).id;
     }
     await loadFamilyData();
     setState({ followupSaving: false, followupEditor: null });
     showToast(ed.id ? 'Follow-up updated ✓' : 'Follow-up added ✓');
+    if (savedId) scheduleFollowupNotification({ id: savedId, title, dueDate });
   } catch (e) { setState({ followupSaving: false }); showToast('Could not save — try again'); }
 }
 
@@ -4077,10 +4135,13 @@ async function handleFollowupDone(id) {
   const f = state.allFollowups.find(x => x.id === id);
   try {
     await db.updateFollowup(id, { status: 'done', completedOn: new Date().toISOString().slice(0,10) });
+    cancelNotification(id);
     // Recurring follow-up → schedule the next occurrence automatically
     if (f && f.recurring && f.recurMonths && f.dueDate) {
       const next = new Date(f.dueDate); next.setMonth(next.getMonth() + f.recurMonths);
-      await db.addFollowup(state.session.user.id, { mid: f.mid, title: f.title, kind: f.kind, dueDate: next.toISOString().slice(0,10), dateSource: 'explicit', recurring: true, recurMonths: f.recurMonths, episodeId: f.episodeId });
+      const nextDueDate = next.toISOString().slice(0,10);
+      const created = await db.addFollowup(state.session.user.id, { mid: f.mid, title: f.title, kind: f.kind, dueDate: nextDueDate, dateSource: 'explicit', recurring: true, recurMonths: f.recurMonths, episodeId: f.episodeId });
+      scheduleFollowupNotification({ id: created.id, title: f.title, dueDate: nextDueDate });
     }
     await loadFamilyData();
     setState({});
@@ -4091,6 +4152,7 @@ async function handleFollowupDone(id) {
 async function handleFollowupDelete(id) {
   try {
     await db.deleteFollowup(id);
+    cancelNotification(id);
     await loadFamilyData();
     setState({ followupEditor: null });
     showToast('Follow-up removed');

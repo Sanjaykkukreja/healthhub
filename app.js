@@ -740,8 +740,9 @@ function renderAuthScreen() {
         ${state.authMessage ? `<div class="mb-4 p-3 bg-emerald-50 border border-emerald-100 rounded-xl text-sm text-emerald-700">${esc(state.authMessage)}</div>` : ''}
         <div class="space-y-3">
           ${m === 'signup' ? `<input id="auth-name" placeholder="Full name" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
-          ${m !== 'newpw' ? `<input id="auth-email" type="email" placeholder="Email address" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
-          ${m !== 'reset' ? `<input id="auth-pw" type="password" placeholder="Password" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
+          ${m !== 'newpw' ? `<input id="auth-email" type="email" autocomplete="username" autocapitalize="none" placeholder="Email address" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
+          ${m !== 'reset' ? `<input id="auth-pw" type="password" autocomplete="${m === 'login' ? 'current-password' : 'new-password'}" placeholder="${m === 'newpw' ? 'New password (8+ characters)' : 'Password'}" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
+          ${m === 'newpw' ? `<input id="auth-pw2" type="password" autocomplete="new-password" placeholder="Type it again" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
         </div>
         <button id="auth-submit" class="w-full mt-5 py-3.5 text-white font-bold rounded-xl text-base hover:opacity-90 transition-opacity disabled:opacity-60 flex items-center justify-center gap-2" style="background:${C.teal}" ${state.authLoading2 ? 'disabled' : ''}>
           ${state.authLoading2 ? spinnerHtml(18, 'text-white') : ''}
@@ -751,7 +752,7 @@ function renderAuthScreen() {
           ${m === 'login' ? `
             <button data-action="auth-mode" data-mode="signup" class="text-sm font-semibold hover:underline" style="color:${C.teal}">Don't have an account? Sign up</button>
             <button data-action="auth-mode" data-mode="reset" class="text-xs text-stone-400 hover:underline">Forgot password?</button>
-          ` : m === 'newpw' ? '' : `
+          ` : m === 'newpw' ? `<button data-action="sign-out" class="text-xs text-stone-400 hover:underline">Cancel and sign out</button>` : `
             <button data-action="auth-mode" data-mode="login" class="text-sm font-semibold hover:underline" style="color:${C.teal}">Back to sign in</button>
           `}
         </div>
@@ -761,7 +762,20 @@ function renderAuthScreen() {
   </div>`;
 }
 
+// Email links must open the website: inside the phone app, location points at the app itself
+const WEB_APP_URL = 'https://sanjaykkukreja.github.io/HealthHub/';
+const authReturnUrl = () => window.Capacitor?.isNativePlatform?.() ? WEB_APP_URL : location.origin + location.pathname;
+
+function authErrorText(e) {
+  const m = e?.message || '';
+  if (e?.name === 'AuthRetryableFetchError' || /failed to fetch|load failed|networkerror/i.test(m)) return "Can't reach the server. Check your internet, wait a minute, then try again.";
+  if (e?.code === 'over_email_send_rate_limit' || /rate limit/i.test(m)) return 'Too many emails requested. Please wait an hour, then try again.';
+  if (e?.code === 'email_address_not_authorized' || /not authorized/i.test(m)) return "This app can't send email to that address yet.";
+  return m && m !== '{}' ? m : 'Something went wrong. Please try again.';
+}
+
 async function handleAuthSubmit() {
+  if (state.authLoading2) return; // already sending
   const mode = state.authMode;
   const email = document.getElementById('auth-email')?.value.trim();
   const pw = document.getElementById('auth-pw')?.value;
@@ -770,27 +784,31 @@ async function handleAuthSubmit() {
   try {
     if (mode === 'newpw') {
       if ((pw || '').length < 8) throw new Error('Use at least 8 characters');
+      if (pw !== document.getElementById('auth-pw2')?.value) throw new Error("The two passwords don't match");
       const { error } = await supabaseClient.auth.updateUser({ password: pw });
       if (error) throw error;
+      // Whoever knew the old password is signed out everywhere else
+      try { await supabaseClient.auth.signOut({ scope: 'others' }); } catch (e) { console.error(e); }
       setState({ authMode: 'login', authLoading2: false });
       showToast('Password updated ✓');
+      await loadMembersForSession(state.session);
       return;
     } else if (mode === 'login') {
       const { error } = await supabaseClient.auth.signInWithPassword({ email, password: pw });
       if (error) throw error;
     } else if (mode === 'signup') {
-      const { error } = await supabaseClient.auth.signUp({ email, password: pw, options: { data: { full_name: name } } });
+      const { error } = await supabaseClient.auth.signUp({ email, password: pw, options: { data: { full_name: name }, emailRedirectTo: authReturnUrl() } });
       if (error) throw error;
-      setState({ authMessage: 'Check your email to confirm your account, then sign in.', authMode: 'login', authLoading2: false });
+      setState({ authMessage: 'Check your email for a link to confirm your account. No email? You may already have an account: sign in or reset your password.', authMode: 'login', authLoading2: false });
       return;
     } else {
-      const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+      const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: authReturnUrl() });
       if (error) throw error;
-      setState({ authMessage: 'Password reset link sent to your email.', authLoading2: false });
+      setState({ authMessage: 'If that email has an account, a reset link is on its way. Check spam too, and use the newest email.', authLoading2: false });
       return;
     }
   } catch (e) {
-    setState({ authError: e.message || 'Something went wrong', authLoading2: false });
+    setState({ authError: authErrorText(e), authLoading2: false });
     return;
   }
   setState({ authLoading2: false });
@@ -3487,9 +3505,16 @@ function render() {
   if (state.authLoading) {
     root.innerHTML = `<div class="min-h-screen bg-stone-50 flex items-center justify-center"><div class="text-center"><div class="w-12 h-12 rounded-2xl mx-auto mb-3 flex items-center justify-center" style="background:${C.teal}">${iconHtml('heart',24,'text-white')}</div>${spinnerHtml(24)}<p class="text-stone-400 text-sm mt-3">Loading HealthHub…</p></div></div>`;
   } else if (!state.session || state.authMode === 'newpw') {
+    // Background events re-render this screen; never wipe what is being typed
+    const typed = [...root.querySelectorAll('input[id^="auth-"]')].map(x => [x.id, x.value]), focus = document.activeElement?.id;
     root.innerHTML = renderAuthScreen();
+    typed.forEach(([id, v]) => { const x = document.getElementById(id); if (x) x.value = v; });
+    if (focus?.startsWith('auth-')) document.getElementById(focus)?.focus();
   } else if (state.membersLoading) {
     root.innerHTML = `<div class="min-h-screen bg-stone-50 flex items-center justify-center"><div class="text-center">${spinnerHtml(28)}<p class="text-stone-400 text-sm mt-3">Loading your profile…</p></div></div>`;
+  } else if (state.membersError) {
+    // A failed load must never look like an empty account
+    root.innerHTML = `<div class="min-h-screen bg-stone-50 flex items-center justify-center p-6"><div class="text-center max-w-xs"><p class="font-bold text-stone-900">Couldn't load your family's records</p><p class="text-sm text-stone-500 mt-1 mb-4">Nothing is lost. Check your internet, wait a minute, then try again.</p><button data-action="retry-load" class="px-5 py-2.5 text-white rounded-xl text-sm font-bold" style="background:${C.teal}">Try again</button><button data-action="sign-out" class="block mx-auto mt-4 text-xs text-stone-400">Sign out</button></div></div>`;
   } else if (state.members.length === 0) {
     root.innerHTML = renderOnboarding();
   } else if (!currentMember()) {
@@ -3621,6 +3646,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'close-more':
       setState({ moreSheetOpen: false });
+      break;
+    case 'retry-load':
+      await loadMembersForSession(state.session);
       break;
     case 'sign-out':
       await supabaseClient.auth.signOut();
@@ -3927,7 +3955,7 @@ document.addEventListener('click', async (e) => {
 // Enter-key handlers
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
-    if (e.target.id === 'auth-pw' || e.target.id === 'auth-email') { e.preventDefault(); handleAuthSubmit(); }
+    if (['auth-pw', 'auth-pw2', 'auth-email'].includes(e.target.id)) { e.preventDefault(); handleAuthSubmit(); }
     if (e.target.id === 'chat-input' && !e.shiftKey) {
       e.preventDefault();
       const input = e.target;
@@ -4429,21 +4457,21 @@ async function handleDeleteAccount() {
 //  APP INITIALISATION
 // ─────────────────────────────────────────
 async function initApp() {
+  const link = window.AUTH_LINK || {};
+  if (link.recovery) state.authMode = 'newpw'; // set first, so nothing loads behind the form
   render(); // show loading state immediately
 
   // Auth state listener
   supabaseClient.auth.onAuthStateChange((event, session) => {
-    const wasLoggedIn = !!state.session;
+    const before = state.session?.user?.id;
     state.session = session;
     if (event === 'PASSWORD_RECOVERY') state.authMode = 'newpw'; // arrived from the reset email
-    if (!wasLoggedIn && session) {
-      loadMembersForSession(session);
-    }
+    if (session?.user?.id !== before) clearUserData(); // signed out, or a different account
     if (!session) {
-      setState({ members: [], currentId: null, records: [], logs: [], metrics: [], chatMsgs: [], episodes: [],
-        allRecords: [], allEpisodes: [], allFollowups: [], allMedicines: [], allDoctors: [], homeInsights: null,
-        uploadModal: null, fileModal: null, medChanges: [], compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
+      if (state.authMode === 'newpw') state.authMode = 'login';
       syncNotifications(); // signed out → clear this phone's reminders
+    } else if (session.user.id !== before) {
+      loadMembersForSession(session);
     }
     render();
   });
@@ -4451,15 +4479,25 @@ async function initApp() {
   const { data: { session } } = await supabaseClient.auth.getSession();
   state.session = session;
   state.authLoading = false;
-  if (session) {
-    await loadMembersForSession(session);
-  } else {
-    render();
+  if ((link.recovery || link.error) && !session) {
+    state.authMode = 'reset';
+    state.authError = 'That link has expired or was already used. Enter your email to get a new one.';
   }
+  if (link.recovery || link.error) history.replaceState(null, '', location.pathname);
+  if (session) await loadMembersForSession(session);
+  render();
+}
+
+function clearUserData() {
+  Object.assign(state, { members: [], membersError: false, currentId: null, records: [], logs: [], metrics: [], chatMsgs: [], episodes: [],
+    allRecords: [], allEpisodes: [], allFollowups: [], allMedicines: [], allDoctors: [], homeInsights: null,
+    uploadModal: null, fileModal: null, medChanges: [], compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
 }
 
 async function loadMembersForSession(session) {
-  setState({ membersLoading: true }, true);
+  // Load nothing until a new password is saved, and never twice at once
+  if (!session || state.authMode === 'newpw' || state.membersLoading) return;
+  setState({ membersLoading: true, membersError: false }, true);
   render();
   try {
     const members = await db.getMembers(session.user.id);
@@ -4477,6 +4515,7 @@ async function loadMembersForSession(session) {
   } catch (e) {
     console.error(e);
     state.membersLoading = false;
+    if (!state.members.length) state.membersError = true;
   }
   render();
 }

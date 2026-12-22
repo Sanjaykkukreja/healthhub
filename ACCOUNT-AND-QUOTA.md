@@ -103,3 +103,18 @@ limit. The `ai` function that is live today accepts the public key printed in
 
 If AI stops working after step 4, paste your backup from step 2 back in and
 deploy it.
+
+## 5. Password reset: settings only you can check
+
+The code can't fix these; they live in the Supabase dashboard.
+
+1. **Authentication → URL Configuration.** Set *Site URL* to
+   `https://sanjaykkukreja.github.io/HealthHub/`. Under *Redirect URLs* add
+   `https://sanjaykkukreja.github.io/HealthHub/**` and the same address with
+   `healthhub` in lower case. Without this, reset links open the wrong page.
+2. **Email delivery.** Supabase's built-in email only reaches members of your
+   Supabase team, at most 2 emails an hour. To let anyone else reset a password,
+   set up your own sender under Authentication → Emails → SMTP Settings.
+3. **Live test**, after merging: on your phone, sign out → Forgot password →
+   open the newest email → choose a new password → sign out → sign in with it.
+   Then tap the same email link again: it should say the link was already used.

@@ -1,10 +1,11 @@
 ## HealthHub CI — builds the app without you owning a Mac.
 ##
 ## Prerequisite (do this locally FIRST, once — see DEPLOYMENT.md Phase 1):
-##   npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/ios
+##   npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/ios @capacitor/local-notifications
+##   npm run build:web
 ##   npx cap add android
 ##   npx cap add ios
-##   npx cap sync
+##   npm run sync
 ##   git add android ios && git commit -m "Add native Android/iOS projects"
 ## The android/ and ios/ folders must already be committed before these
 ## workflows will find anything to build — Capacitor projects are meant to be
@@ -37,7 +38,7 @@ workflows:
       - name: Install npm dependencies
         script: npm install
       - name: Sync web assets into native project
-        script: npx cap sync android
+        script: npm run sync -- android
       - name: Build debug APK
         script: |
           cd android
@@ -65,7 +66,7 @@ workflows:
       - name: Install npm dependencies
         script: npm install
       - name: Sync web assets into native project
-        script: npx cap sync ios
+        script: npm run sync -- ios
       - name: Install CocoaPods dependencies
         script: |
           cd ios/App

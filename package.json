@@ -4,9 +4,10 @@
   "private": true,
   "description": "HealthHub native wrapper (Capacitor) — same vanilla-JS site, packaged for iOS and Android.",
   "scripts": {
-    "sync": "npx cap sync",
+    "build:web": "node scripts/build-web.js",
+    "sync": "npm run build:web && npx cap sync",
     "open:android": "npx cap open android",
     "open:ios": "npx cap open ios",
-    "run:android": "npx cap run android"
+    "run:android": "npm run sync && npx cap run android"
   }
 }

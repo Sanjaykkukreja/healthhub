@@ -26,15 +26,16 @@ where npm/Xcode/Android Studio actually exist.
 
 ## Phase 1 — Turn the site into a Capacitor project **[RUN LOCALLY]**
 
-This repo already has `package.json`, `capacitor.config.json`, and a `www/`
-folder (containing copies of index.html/app.js/config.js/styles.css — this is
-the folder Capacitor packages into the app). Run, in the repo root:
+This repo already has `package.json` and `capacitor.config.json`. The `www/`
+folder that goes into the app is generated from the live site files each time
+you run `npm run sync`, so always use that instead of `npx cap sync`. Run, in the repo root:
 
 ```bash
-npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/ios
+npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/ios @capacitor/local-notifications
+npm run build:web
 npx cap add android
 npx cap add ios
-npx cap sync
+npm run sync
 ```
 
 This generates `android/` and `ios/` folders — real native projects. You'll see
@@ -50,7 +51,7 @@ edited directly (that's where the share-sheet native code in Phase 3 lives);
 regenerating them from scratch would wipe that out.
 
 ```bash
-git add android ios package.json capacitor.config.json www
+git add android ios package.json package-lock.json capacitor.config.json
 git commit -m "Add native Android/iOS projects via Capacitor"
 ```
 
@@ -213,6 +214,17 @@ app development. Budget real time for this one.
 
 ## Phase 5 — Developer accounts, store listings, and submission
 
+**Decide this before paying for any account.** Google says health apps, "such as
+Medical apps", must be published from an *Organization* account, not a personal
+one. Apple says apps in regulated fields such as healthcare should come from a
+legal entity rather than an individual. HealthHub manages records, medicines and
+AI answers about them, so assume both rules apply. An organization account needs
+a registered business and a D-U-N-S number. Phases 1–4 need no account at all:
+installing the APK on family phones is a complete finish line by itself.
+
+Sources: support.google.com/googleplay/android-developer/answer/10788890 and
+Apple App Review Guidelines 5.1.1(ix).
+
 1. Apple Developer Program — $99/yr, apple.com/developer, needs ID verification
    (can take a few days first time).
 2. Google Play Console — $25 one-time, play.google.com/console.
@@ -222,7 +234,10 @@ app development. Budget real time for this one.
    - A hosted privacy policy page (plain static HTML is fine — one more thing
      to publish on GitHub Pages).
    - Apple's "App Privacy" questionnaire (what data you collect, why).
-   - Google Play's "Data Safety" form (same idea, different form).
+   - Google Play's "Data Safety" form (same idea, different form), plus its
+     Health apps declaration.
+   - **An AI consent screen**: before the first upload, say that the document is
+     sent to Anthropic, and get a clear yes. Apple requires this (5.1.2(i)).
    - **Self-serve account deletion inside the app** — both stores require this
      now; an email request is not enough. Add a "Delete my account" action in
      Settings that calls Supabase to wipe the user's rows and deletes the auth

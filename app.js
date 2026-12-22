@@ -16,7 +16,28 @@ const MEMBER_COLORS = ['#0F5B6E', '#7C3AED', '#059669', '#D97706', '#DC2626', '#
 // AI requests go through our Supabase Edge Function (keeps the Anthropic key server-side).
 // Derived automatically from the SUPABASE_URL you set in config.js.
 const AI_ENDPOINT = `${SUPABASE_URL}/functions/v1/ai`;
-const AI_HEADERS = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${SUPABASE_ANON_KEY}`, 'apikey': SUPABASE_ANON_KEY };
+// Every AI call goes through here and carries the signed-in user's own token, so the
+// Edge Function can tell who is asking (needed for both the login check and the quota).
+async function callAI(body) {
+  const { data: { session } } = await supabaseClient.auth.getSession();
+  if (!session) throw new Error('Please sign in again to use AI features.');
+  const res = await fetch(AI_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}`, 'apikey': SUPABASE_ANON_KEY },
+    body: JSON.stringify(body),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || d.error) {
+    const msg = typeof d.error === 'string' ? d.error : d.error?.message;
+    const err = new Error(msg || `AI error (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return d;
+}
+// Account deletion needs the service-role key server-side, so it's its own
+// Edge Function too — see supabase/functions/delete-account/index.ts
+const DELETE_ACCOUNT_ENDPOINT = `${SUPABASE_URL}/functions/v1/delete-account`;
 
 // ─────────────────────────────────────────
 //  GLOBAL STATE
@@ -213,6 +234,27 @@ const db = {
     for (const k in patch) if (map[k]) upd[map[k]] = patch[k];
     const { error } = await supabaseClient.from('family_members').update(upd).eq('id', memberId);
     if (error) throw error;
+  },
+  async getUsageQuota(userId) {
+    // Reads the server-maintained counter — the real limit is enforced inside
+    // the `ai` Edge Function before it ever calls Anthropic; this is just the
+    // read-only view for Settings. Row may not exist yet for a brand-new user.
+    const { data, error } = await supabaseClient.from('ai_usage').select('*').eq('owner_id', userId).maybeSingle();
+    if (error) throw error;
+    if (!data) return { used: 0, limit: 40, resetsOn: null };
+    const resets = new Date(new Date(data.period_start).getTime() + 7 * 86400000);
+    // Window already over → the server starts a fresh one on the next AI call
+    return resets <= new Date() ? { used: 0, limit: data.scans_limit, resetsOn: null }
+                                : { used: data.scans_used, limit: data.scans_limit, resetsOn: resets };
+  },
+  async deleteMyAccount() {
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    const res = await fetch(DELETE_ACCOUNT_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}`, 'apikey': SUPABASE_ANON_KEY },
+    });
+    if (!res.ok) { const t = await res.text().catch(()=> ''); throw new Error(t || 'Delete failed'); }
+    return res.json();
   },
   async deleteMember(memberId) {
     // records, episodes, followups, lab_values referencing this member cascade-delete via FK.
@@ -514,15 +556,11 @@ async function analyseDocument(file) {
   const block = isPDF
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } }
     : { type: 'image', source: { type: 'base64', media_type: mediaType, data: b64 } };
-  const res = await fetch(AI_ENDPOINT, {
-    method: 'POST', headers: AI_HEADERS,
+  const d = await callAI({
     // max_tokens raised from 2000 → 3200: reports with many lab values (12+ parameters) were
     // running out of room mid-JSON, truncating the response and breaking parsing ("Expected ']'").
-    body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 3200, messages: [{ role: 'user', content: [block, { type: 'text', text: EXTRACT_PROMPT }] }] })
+    model: 'claude-sonnet-4-6', max_tokens: 3200, messages: [{ role: 'user', content: [block, { type: 'text', text: EXTRACT_PROMPT }] }]
   });
-  if (!res.ok) throw new Error(`AI error (${res.status})`);
-  const d = await res.json();
-  if (d.error) throw new Error(d.error.message);
   const raw = (d.content?.[0]?.text || '').replace(/```json\n?|```\n?/g, '').trim();
   try { return JSON.parse(raw); }
   catch {
@@ -2109,14 +2147,10 @@ Style: Warm, practical, 2-4 short paragraphs max. Plain English. Indian food/bra
   setState({ chatLoading: true });
   scrollChatToBottom();
   try {
-    const res = await fetch(AI_ENDPOINT, {
-      method: 'POST', headers: AI_HEADERS,
-      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 1000, system: SYSTEM, messages: msgs.map(x => ({ role: x.role, content: x.content })) })
-    });
-    const d = await res.json();
+    const d = await callAI({ model: 'claude-sonnet-4-6', max_tokens: 1000, system: SYSTEM, messages: msgs.map(x => ({ role: x.role, content: x.content })) });
     msgs.push({ role: 'assistant', content: d.content?.[0]?.text || 'Sorry, please try again.' });
-  } catch {
-    msgs.push({ role: 'assistant', content: 'Connection error. Please retry.' });
+  } catch (e) {
+    msgs.push({ role: 'assistant', content: e.status === 429 ? e.message : 'Connection error. Please retry.' });
   }
   if (state.chatMsgs !== msgs) return;
   setState({ chatLoading: false });
@@ -2759,14 +2793,10 @@ ${lines}`;
 
   setState({ compareLoading: true });
   try {
-    const res = await fetch(AI_ENDPOINT, {
-      method: 'POST', headers: AI_HEADERS,
-      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 500, messages: [{ role: 'user', content: prompt }] })
-    });
-    const d = await res.json();
+    const d = await callAI({ model: 'claude-sonnet-4-6', max_tokens: 500, messages: [{ role: 'user', content: prompt }] });
     setState({ compareLoading: false, compareInsight: d.content?.[0]?.text || 'Could not generate a reading. Please try again.' });
-  } catch {
-    setState({ compareLoading: false, compareInsight: 'Connection error — please try again.' });
+  } catch (e) {
+    setState({ compareLoading: false, compareInsight: e.status === 429 ? e.message : 'Connection error — please try again.' });
   }
 }
 
@@ -3040,11 +3070,7 @@ Family:
 ${JSON.stringify(members, null, 0)}`;
 
   try {
-    const res = await fetch(AI_ENDPOINT, {
-      method: 'POST', headers: AI_HEADERS,
-      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 1200, messages: [{ role: 'user', content: prompt }] })
-    });
-    const d = await res.json();
+    const d = await callAI({ model: 'claude-sonnet-4-6', max_tokens: 1200, messages: [{ role: 'user', content: prompt }] });
     let text = (d.content?.[0]?.text || '').trim();
     text = text.replace(/^```json\s*|^```\s*|```$/g, '').trim();
     const parsed = JSON.parse(text);
@@ -3053,7 +3079,7 @@ ${JSON.stringify(members, null, 0)}`;
   } catch (e) {
     console.error('Home insight generation failed', e);
     setState({ homeGenerating: false });
-    showToast('Could not refresh the weekly update — try again');
+    showToast(e.status === 429 ? 'Weekly AI limit reached — update skipped' : 'Could not refresh the weekly update — try again');
   }
 }
 
@@ -3096,6 +3122,28 @@ function renderSettings() {
         <div><p class="text-2xl font-black text-stone-900">≈₹${estCost}</p><p class="text-xs text-stone-400">Est. spend</p></div>
       </div>
       <p class="text-xs text-stone-400 mt-3">A rough estimate based on activity in this session. For your exact API balance, check console.anthropic.com → Billing.</p>
+      ${state.usageQuota ? `<div class="mt-4 pt-4 border-t border-stone-100">
+        <div class="flex items-center justify-between mb-1.5"><p class="text-xs font-bold text-stone-500">AI requests this week</p><p class="text-xs font-bold text-stone-700">${state.usageQuota.used} / ${state.usageQuota.limit}</p></div>
+        <div class="h-2 bg-stone-100 rounded-full overflow-hidden"><div class="h-full rounded-full" style="width:${Math.min(100, (state.usageQuota.used/state.usageQuota.limit)*100)}%;background:${state.usageQuota.used>=state.usageQuota.limit?C.rose:C.teal}"></div></div>
+        <p class="text-xs text-stone-400 mt-1.5">${state.usageQuota.resetsOn ? `Refills ${fmtDate(state.usageQuota.resetsOn)}.` : 'Refills every 7 days.'} You can always add records manually without AI.</p>
+      </div>` : ''}
+    </div>
+
+    <div class="bg-white rounded-2xl border border-rose-100 shadow-sm p-5">
+      <p class="text-xs font-bold text-rose-400 uppercase tracking-wide mb-3">Danger Zone</p>
+      ${!state.deleteAccountConfirming ? `
+        <p class="text-sm text-stone-500 mb-3">Permanently delete your account and every family member's data — records, threads, follow-ups, medicines, doctors. This cannot be undone.</p>
+        <button data-action="open-delete-account" class="w-full py-2.5 border border-rose-200 rounded-xl text-sm font-bold text-rose-600 hover:bg-rose-50">Delete My Account</button>
+      ` : `
+        <div class="bg-rose-50 rounded-xl p-4 space-y-3">
+          <p class="text-sm font-bold text-rose-700">Are you sure?</p>
+          <p class="text-xs text-rose-600">This deletes ${esc(email)} and ALL family data behind it, for every member, permanently. There is no undo.</p>
+          <div class="flex gap-2">
+            <button data-action="cancel-delete-account" class="flex-1 py-2 rounded-lg text-sm font-bold text-stone-600 bg-white border border-stone-200">Cancel</button>
+            <button data-action="confirm-delete-account" ${state.deletingAccount?'disabled':''} class="flex-1 py-2 rounded-lg text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50">${state.deletingAccount?'Deleting…':'Yes, delete everything'}</button>
+          </div>
+        </div>
+      `}
     </div>
   </div>`;
 }
@@ -3343,12 +3391,23 @@ document.addEventListener('click', async (e) => {
     case 'goto':
       setState({ page: el.dataset.page, memberMenuOpen: false, moreSheetOpen: false, recordSelectedId: null });
       if (el.dataset.page === 'home') maybeRefreshHomeInsights();
+      if (el.dataset.page === 'settings') loadUsageQuota();
+      break;
+    case 'open-delete-account':
+      setState({ deleteAccountConfirming: true });
+      break;
+    case 'cancel-delete-account':
+      setState({ deleteAccountConfirming: false });
+      break;
+    case 'confirm-delete-account':
+      await handleDeleteAccount();
       break;
     case 'refresh-home':
       await generateHomeInsights();
       break;
     case 'goto-close-more':
       setState({ page: el.dataset.page, moreSheetOpen: false });
+      if (el.dataset.page === 'settings') loadUsageQuota();
       break;
     case 'goto-close-membermenu':
       setState({ page: el.dataset.page, memberMenuOpen: false });
@@ -4165,6 +4224,27 @@ async function handleDeleteMember(id) {
     setState(patch);
     showToast(`${mem.name} deleted`);
   } catch { showToast('Could not delete — try again'); }
+}
+
+async function loadUsageQuota() {
+  if (!state.session) return;
+  try {
+    const q = await db.getUsageQuota(state.session.user.id);
+    setState({ usageQuota: q });
+  } catch { /* non-critical — Settings still works without it */ }
+}
+
+async function handleDeleteAccount() {
+  setState({ deletingAccount: true });
+  try {
+    await db.deleteMyAccount();
+    // Server already wiped all data and the auth user — just sign out locally.
+    await supabaseClient.auth.signOut();
+    showToast('Account deleted');
+  } catch (e) {
+    setState({ deletingAccount: false, deleteAccountConfirming: false });
+    showToast('Could not delete account — try again, or contact support');
+  }
 }
 
 // ─────────────────────────────────────────

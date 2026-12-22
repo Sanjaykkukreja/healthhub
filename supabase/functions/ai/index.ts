@@ -1,12 +1,8 @@
 // HealthHub · ai Edge Function
 //
-// Deploy with: supabase functions deploy ai
-// REPLACES the version currently running in Supabase. That version accepts the
-// public anon key, which is visible in config.js, so anyone could spend your
-// Anthropic credit. This one only answers signed-in users, within their quota.
-//
-// Before deploying: run schema-update-account-lifecycle.sql, and keep a copy of
-// the current function from the Supabase dashboard in case you need to go back.
+// Paste this whole file into Supabase → Edge Functions → ai → Code, then Deploy.
+// The old version answered the public key in config.js, so anyone could spend your
+// Anthropic credit. This one answers only people signed in to the app.
 // Uses the ANTHROPIC_API_KEY secret you already have.
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
@@ -38,12 +34,6 @@ Deno.serve(async (req) => {
 
     const body = await req.json();
     if (!Array.isArray(body?.messages) || body.messages.length === 0) return reply(400, { error: "No message to send" });
-
-    const { data: allowed, error: quotaErr } = await admin.rpc("check_and_increment_usage", { p_owner_id: user.id });
-    if (quotaErr) return reply(500, { error: "Usage check failed" });
-    if (!allowed) {
-      return reply(429, { error: "Weekly AI limit reached. It refills within 7 days. You can still add records manually." });
-    }
 
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",

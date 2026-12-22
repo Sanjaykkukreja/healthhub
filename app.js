@@ -17,6 +17,9 @@ const MEMBER_COLORS = ['#0F5B6E', '#7C3AED', '#059669', '#D97706', '#DC2626', '#
 // Derived automatically from the SUPABASE_URL you set in config.js.
 const AI_ENDPOINT = `${SUPABASE_URL}/functions/v1/ai`;
 const AI_HEADERS = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${SUPABASE_ANON_KEY}`, 'apikey': SUPABASE_ANON_KEY };
+// Account deletion needs the service-role key server-side, so it's its own
+// Edge Function too — see supabase/functions/delete-account/index.ts
+const DELETE_ACCOUNT_ENDPOINT = `${SUPABASE_URL}/functions/v1/delete-account`;
 
 // ─────────────────────────────────────────
 //  GLOBAL STATE
@@ -208,6 +211,24 @@ const db = {
     for (const k in patch) if (map[k]) upd[map[k]] = patch[k];
     const { error } = await supabaseClient.from('family_members').update(upd).eq('id', memberId);
     if (error) throw error;
+  },
+  async getUsageQuota(userId) {
+    // Reads the server-maintained counter — the real limit is enforced inside
+    // the `ai` Edge Function before it ever calls Anthropic; this is just the
+    // read-only view for Settings. Row may not exist yet for a brand-new user.
+    const { data, error } = await supabaseClient.from('ai_usage').select('*').eq('owner_id', userId).maybeSingle();
+    if (error) throw error;
+    return data ? { used: data.scans_used, limit: data.scans_limit, periodStart: data.period_start }
+                : { used: 0, limit: 150, periodStart: null };
+  },
+  async deleteMyAccount() {
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    const res = await fetch(DELETE_ACCOUNT_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}`, 'apikey': SUPABASE_ANON_KEY },
+    });
+    if (!res.ok) { const t = await res.text().catch(()=> ''); throw new Error(t || 'Delete failed'); }
+    return res.json();
   },
   async deleteMember(memberId) {
     // records, episodes, followups, lab_values referencing this member cascade-delete via FK.
@@ -3064,6 +3085,28 @@ function renderSettings() {
         <div><p class="text-2xl font-black text-stone-900">≈₹${estCost}</p><p class="text-xs text-stone-400">Est. spend</p></div>
       </div>
       <p class="text-xs text-stone-400 mt-3">A rough estimate based on activity in this session. For your exact API balance, check console.anthropic.com → Billing.</p>
+      ${state.usageQuota ? `<div class="mt-4 pt-4 border-t border-stone-100">
+        <div class="flex items-center justify-between mb-1.5"><p class="text-xs font-bold text-stone-500">AI scans this month</p><p class="text-xs font-bold text-stone-700">${state.usageQuota.used} / ${state.usageQuota.limit}</p></div>
+        <div class="h-2 bg-stone-100 rounded-full overflow-hidden"><div class="h-full rounded-full" style="width:${Math.min(100, (state.usageQuota.used/state.usageQuota.limit)*100)}%;background:${state.usageQuota.used>=state.usageQuota.limit?C.rose:C.teal}"></div></div>
+        <p class="text-xs text-stone-400 mt-1.5">Resets monthly. This limit protects against runaway or accidental usage — raise it in Supabase any time.</p>
+      </div>` : ''}
+    </div>
+
+    <div class="bg-white rounded-2xl border border-rose-100 shadow-sm p-5">
+      <p class="text-xs font-bold text-rose-400 uppercase tracking-wide mb-3">Danger Zone</p>
+      ${!state.deleteAccountConfirming ? `
+        <p class="text-sm text-stone-500 mb-3">Permanently delete your account and every family member's data — records, threads, follow-ups, medicines, doctors. This cannot be undone.</p>
+        <button data-action="open-delete-account" class="w-full py-2.5 border border-rose-200 rounded-xl text-sm font-bold text-rose-600 hover:bg-rose-50">Delete My Account</button>
+      ` : `
+        <div class="bg-rose-50 rounded-xl p-4 space-y-3">
+          <p class="text-sm font-bold text-rose-700">Are you sure?</p>
+          <p class="text-xs text-rose-600">This deletes ${email} and ALL family data behind it, for every member, permanently. There is no undo.</p>
+          <div class="flex gap-2">
+            <button data-action="cancel-delete-account" class="flex-1 py-2 rounded-lg text-sm font-bold text-stone-600 bg-white border border-stone-200">Cancel</button>
+            <button data-action="confirm-delete-account" ${state.deletingAccount?'disabled':''} class="flex-1 py-2 rounded-lg text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50">${state.deletingAccount?'Deleting…':'Yes, delete everything'}</button>
+          </div>
+        </div>
+      `}
     </div>
   </div>`;
 }
@@ -3311,6 +3354,16 @@ document.addEventListener('click', async (e) => {
     case 'goto':
       setState({ page: el.dataset.page, memberMenuOpen: false, moreSheetOpen: false, recordSelectedId: null });
       if (el.dataset.page === 'home') maybeRefreshHomeInsights();
+      if (el.dataset.page === 'settings') loadUsageQuota();
+      break;
+    case 'open-delete-account':
+      setState({ deleteAccountConfirming: true });
+      break;
+    case 'cancel-delete-account':
+      setState({ deleteAccountConfirming: false });
+      break;
+    case 'confirm-delete-account':
+      await handleDeleteAccount();
       break;
     case 'refresh-home':
       await generateHomeInsights();
@@ -4124,6 +4177,27 @@ async function handleDeleteMember(id) {
     setState(patch);
     showToast(`${mem.name} deleted`);
   } catch { showToast('Could not delete — try again'); }
+}
+
+async function loadUsageQuota() {
+  if (!state.session) return;
+  try {
+    const q = await db.getUsageQuota(state.session.user.id);
+    setState({ usageQuota: q });
+  } catch { /* non-critical — Settings still works without it */ }
+}
+
+async function handleDeleteAccount() {
+  setState({ deletingAccount: true });
+  try {
+    await db.deleteMyAccount();
+    // Server already wiped all data and the auth user — just sign out locally.
+    await supabaseClient.auth.signOut();
+    showToast('Account deleted');
+  } catch (e) {
+    setState({ deletingAccount: false, deleteAccountConfirming: false });
+    showToast('Could not delete account — try again, or contact support');
+  }
 }
 
 // ─────────────────────────────────────────

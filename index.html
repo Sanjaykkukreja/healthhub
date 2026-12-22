@@ -29,6 +29,15 @@
 <body>
   <div id="root"></div>
 
+  <!-- Note what an email link brought us BEFORE Supabase reads and clears it. Its own
+       "password recovery" signal can fire before app.js has loaded, and be missed. -->
+  <script>
+    (function () {
+      var h = new URLSearchParams(location.hash.slice(1)), q = new URLSearchParams(location.search);
+      window.AUTH_LINK = { recovery: h.get('type') === 'recovery', error: h.get('error_code') || q.get('error_code') || h.get('error') || q.get('error') };
+    })();
+  </script>
+
   <!-- Config must load before app.js -->
   <script src="config.js"></script>
   <script src="app.js"></script>

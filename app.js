@@ -172,13 +172,18 @@ const feelInfo = f => {
 const fileToBase64 = file => new Promise((res, rej) => {
   const r = new FileReader(); r.onload = () => res(r.result.split(',')[1]); r.onerror = rej; r.readAsDataURL(file);
 });
-const nameMatches = (extracted, current) => {
-  if (!extracted || !current) return true;
-  const clean = s => s.toLowerCase().replace(/[^a-z\s]/g, '').trim();
-  const eParts = clean(extracted).split(/\s+/).filter(Boolean);
-  const cParts = clean(current).split(/\s+/).filter(Boolean);
-  return eParts.some(ep => cParts.some(cp => cp === ep || cp.includes(ep) || ep.includes(cp)));
-};
+// Which family member is a document for? Matches on first name only: a family usually shares
+// a surname, so a surname match says nothing. Returns null when unsure, so the user picks.
+function matchMember(nameOnDoc, members) {
+  const parts = s => (s || '').toLowerCase().replace(/[^\p{L}\p{M}\s]/gu, ' ').split(/\s+/)
+    .filter(w => w.length > 1 && !/^(mr|mrs|ms|miss|dr|master|baby|shri|smt|kumari)$/.test(w));
+  const doc = parts(nameOnDoc);
+  const hits = members.filter(m => { const p = parts(m.name); return p.length && doc.includes(p[0]); });
+  if (hits.length <= 1) return hits[0] || null;
+  // Same first name twice in the family: accept only a full-name match
+  const full = hits.filter(m => parts(m.name).every(w => doc.includes(w)));
+  return full.length === 1 ? full[0] : null;
+}
 
 // ─────────────────────────────────────────
 //  DATA LAYER  (Supabase CRUD)
@@ -259,7 +264,7 @@ const db = {
   },
   async updateFollowup(id, patch) {
     const upd = {};
-    const map = { title:'title', kind:'kind', dueDate:'due_date', status:'status', notes:'notes',
+    const map = { mid:'member_id', title:'title', kind:'kind', dueDate:'due_date', status:'status', notes:'notes',
       recurring:'recurring', recurMonths:'recur_months', completedOn:'completed_on', completedRecordId:'completed_record_id' };
     for (const k in patch) if (map[k]) upd[map[k]] = patch[k];
     const { error } = await supabaseClient.from('followups').update(upd).eq('id', id);
@@ -371,6 +376,11 @@ const db = {
     // Threads are family-level folders, so moving a record to another person keeps its thread.
     const { error } = await supabaseClient.from('medical_records').update({ member_id: memberId }).eq('id', recordId);
     if (error) throw error;
+    // Medicines and follow-ups read from this document belong to the same person
+    for (const table of ['followups', 'medicines']) {
+      const { error: e2 } = await supabaseClient.from(table).update({ member_id: memberId }).eq('source_record_id', recordId);
+      if (e2) throw e2;
+    }
   },
   async updateRecordFields(recordId, patch) {
     const upd = {};
@@ -418,6 +428,11 @@ const db = {
     const { error } = await supabaseClient.storage.from('medical-documents').upload(path, file, { cacheControl: '3600', upsert: false });
     if (error) throw error;
     return path;
+  },
+  async deleteFiles(paths) {
+    if (!paths.length) return;
+    const { error } = await supabaseClient.storage.from('medical-documents').remove(paths);
+    if (error) console.error('Could not remove stored files', error);
   },
   async getSignedUrl(filePath) {
     // Creates a temporary (1 hour) private link to view/download the original file
@@ -618,23 +633,23 @@ function renderAuthScreen() {
         <p class="text-stone-400 mt-1 text-sm">Your personal health intelligence</p>
       </div>
       ${cardOpen('p-6')}
-        <h2 class="text-lg font-bold text-stone-900 mb-5">${m === 'login' ? 'Sign in' : m === 'signup' ? 'Create account' : 'Reset password'}</h2>
+        <h2 class="text-lg font-bold text-stone-900 mb-5">${m === 'login' ? 'Sign in' : m === 'signup' ? 'Create account' : m === 'newpw' ? 'Choose a new password' : 'Reset password'}</h2>
         ${state.authError ? `<div class="mb-4 p-3 bg-rose-50 border border-rose-100 rounded-xl text-sm text-rose-700">${esc(state.authError)}</div>` : ''}
         ${state.authMessage ? `<div class="mb-4 p-3 bg-emerald-50 border border-emerald-100 rounded-xl text-sm text-emerald-700">${esc(state.authMessage)}</div>` : ''}
         <div class="space-y-3">
           ${m === 'signup' ? `<input id="auth-name" placeholder="Full name" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
-          <input id="auth-email" type="email" placeholder="Email address" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>
+          ${m !== 'newpw' ? `<input id="auth-email" type="email" placeholder="Email address" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
           ${m !== 'reset' ? `<input id="auth-pw" type="password" placeholder="Password" class="w-full px-4 py-3.5 border border-stone-200 rounded-xl text-base focus:outline-none focus:ring-2 focus:ring-teal-600"/>` : ''}
         </div>
         <button id="auth-submit" class="w-full mt-5 py-3.5 text-white font-bold rounded-xl text-base hover:opacity-90 transition-opacity disabled:opacity-60 flex items-center justify-center gap-2" style="background:${C.teal}" ${state.authLoading2 ? 'disabled' : ''}>
           ${state.authLoading2 ? spinnerHtml(18, 'text-white') : ''}
-          ${m === 'login' ? 'Sign In' : m === 'signup' ? 'Create Account' : 'Send Reset Link'}
+          ${m === 'login' ? 'Sign In' : m === 'signup' ? 'Create Account' : m === 'newpw' ? 'Save Password' : 'Send Reset Link'}
         </button>
         <div class="mt-4 flex flex-col gap-2 text-center">
           ${m === 'login' ? `
             <button data-action="auth-mode" data-mode="signup" class="text-sm font-semibold hover:underline" style="color:${C.teal}">Don't have an account? Sign up</button>
             <button data-action="auth-mode" data-mode="reset" class="text-xs text-stone-400 hover:underline">Forgot password?</button>
-          ` : `
+          ` : m === 'newpw' ? '' : `
             <button data-action="auth-mode" data-mode="login" class="text-sm font-semibold hover:underline" style="color:${C.teal}">Back to sign in</button>
           `}
         </div>
@@ -651,7 +666,14 @@ async function handleAuthSubmit() {
   const name = document.getElementById('auth-name')?.value.trim();
   setState({ authError: '', authMessage: '', authLoading2: true });
   try {
-    if (mode === 'login') {
+    if (mode === 'newpw') {
+      if ((pw || '').length < 8) throw new Error('Use at least 8 characters');
+      const { error } = await supabaseClient.auth.updateUser({ password: pw });
+      if (error) throw error;
+      setState({ authMode: 'login', authLoading2: false });
+      showToast('Password updated ✓');
+      return;
+    } else if (mode === 'login') {
       const { error } = await supabaseClient.auth.signInWithPassword({ email, password: pw });
       if (error) throw error;
     } else if (mode === 'signup') {
@@ -660,7 +682,7 @@ async function handleAuthSubmit() {
       setState({ authMessage: 'Check your email to confirm your account, then sign in.', authMode: 'login', authLoading2: false });
       return;
     } else {
-      const { error } = await supabaseClient.auth.resetPasswordForEmail(email);
+      const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
       if (error) throw error;
       setState({ authMessage: 'Password reset link sent to your email.', authLoading2: false });
       return;
@@ -934,8 +956,9 @@ async function runUploadAnalysis(file) {
     let targetId = state.lastUploadMemberId || state.currentId;
     let aiMatchId = null;
     if (extracted.patientName) {
-      const match = state.members.find(mm => nameMatches(extracted.patientName, mm.name));
-      if (match) { aiMatchId = match.id; targetId = match.id; }
+      // The document names someone: use that match, or make the user choose. Never default.
+      const match = matchMember(extracted.patientName, activeMembers());
+      aiMatchId = targetId = match ? match.id : null;
     }
     setState({ uploadModal: { ...state.uploadModal, phase: 'review', ext: extracted, pct: 100, aiMatchId }, uploadTargetId: targetId });
   } catch (e) {
@@ -948,8 +971,14 @@ async function saveUploadRecord(memberId) {
   const um = state.uploadModal;
   setState({ uploadModal: { ...um, uploading: true } });
   try {
-    let filePath = null;
-    try { filePath = await db.uploadFile(um.file, state.session.user.id); } catch {}
+    let filePath;
+    try { filePath = await db.uploadFile(um.file, state.session.user.id); }
+    catch {
+      // Stay on the review screen: the AI result is kept and nothing is half-saved
+      setState({ uploadModal: { ...um, uploading: false } });
+      showToast('File not stored, so nothing was saved. Try again');
+      return;
+    }
     const ext = um.ext;
     const rec = {
       mid: memberId, date: ext.date || new Date().toISOString().split('T')[0],
@@ -1151,7 +1180,7 @@ function renderUploadModal() {
         <!-- WHO IS THIS FOR? -->
         <div class="p-3 bg-white border-2 border-teal-200 rounded-2xl">
           <div class="flex items-center gap-1.5 mb-2">${iconHtml('user',13,'text-teal-600')}<p class="text-xs font-bold text-stone-700 uppercase tracking-wide">Who is this for?</p></div>
-          ${um.ext.patientName ? `<p class="text-xs text-stone-400 mb-2">Document shows: <span class="font-semibold text-stone-600">${esc(um.ext.patientName)}</span>${um.aiMatchId?' · matched automatically':''}</p>` : ''}
+          ${um.ext.patientName ? `<p class="text-xs text-stone-400 mb-2">Document shows: <span class="font-semibold text-stone-600">${esc(um.ext.patientName)}</span>${um.aiMatchId?' · matched by first name':' · please pick who this is'}</p>` : ''}
           <div class="flex gap-2 overflow-x-auto pb-1 hide-scrollbar">
             ${activeMembers().map(mem => `<button data-action="set-upload-target" data-id="${mem.id}" class="flex items-center gap-2 px-3 py-2 rounded-xl border-2 whitespace-nowrap flex-shrink-0 ${state.uploadTargetId===mem.id?'border-teal-400 bg-teal-50':'border-stone-200 bg-white'}">
               <div class="w-6 h-6 rounded-full flex items-center justify-center text-white flex-shrink-0" style="background:${mem.color};font-size:10px;font-weight:800">${mem.avatar}</div>
@@ -2019,14 +2048,14 @@ const QUICK_QUESTIONS = ['Explain my HbA1c result','Best foods for pre-diabetes?
 function initChatIfNeeded() {
   if (state.chatMsgs.length > 0) return;
   const m = currentMember();
-  const uploaded = state.records.filter(r => r.source === 'upload');
+  const uploaded = state.allRecords.filter(r => r.mid === m.id && r.source === 'upload');
   state.chatMsgs = [{ role: 'assistant', content: `Hello ${m.name.split(' ')[0]}! I'm your AI Health Assistant.\n\nI know your full profile: ${m.conditions.join(', ') || 'conditions not added yet'}${uploaded.length>0?`, and I've reviewed ${uploaded.length} uploaded document(s)`:''}.\n\nAsk me anything about your health, test results, diet, symptoms, or what to ask your doctor.` }];
 }
 
 function renderAIDoctor() {
   initChatIfNeeded();
   const m = currentMember();
-  const uploaded = state.records.filter(r => r.source === 'upload');
+  const uploaded = state.allRecords.filter(r => r.mid === m.id && r.source === 'upload');
   const msgsHtml = state.chatMsgs.map(msg => msg.role === 'user'
     ? `<div class="flex justify-end"><div class="max-w-sm md:max-w-lg px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap text-white rounded-tr-sm" style="background:${C.teal}">${esc(msg.content)}</div></div>`
     : `<div class="flex justify-start"><div class="w-7 h-7 rounded-full flex items-center justify-center mr-2 flex-shrink-0 mt-1" style="background:${C.teal}">${iconHtml('brain',13,'text-white')}</div><div class="max-w-sm md:max-w-lg px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap bg-stone-50 text-stone-800 rounded-tl-sm">${esc(msg.content)}</div></div>`
@@ -2061,13 +2090,13 @@ function renderAIDoctor() {
 async function sendChatMessage(text) {
   if (!text || !text.trim() || state.chatLoading) return;
   const m = currentMember();
-  const uploaded = state.records.filter(r => r.source === 'upload');
-  const recentDocs = uploaded.slice(0,5).map(r => `• ${r.title} (${fmtDate(r.date)}): ${r.summary}${r.extracted?.keyValues?.length?` — ${r.extracted.keyValues.slice(0,3).map(k=>`${k.name}: ${k.value} (${k.status})`).join(', ')}`:''}`).join('\n');
+  const uploaded = state.allRecords.filter(r => r.mid === m.id && r.source === 'upload');
+  const recentDocs = uploaded.slice(0,5).map(r => `• ${r.title} (${fmtDate(r.date)}): ${r.summary}${r.extracted?.keyValues?.length?` — ${[...r.extracted.keyValues].sort((a,b) => (a.status==='normal') - (b.status==='normal')).slice(0,12).map(k=>`${k.name}: ${k.value} (${k.status})`).join(', ')}`:''}`).join('\n');
   const SYSTEM = `You are a warm AI health assistant (not a doctor).
 Patient: ${m.name}, ${m.age}y ${m.gender||''}, Blood: ${m.blood||'unknown'}
 Conditions: ${m.conditions.join(', ')||'none specified'}
-Medications: ${m.medications.map(x=>`${x.name} ${x.dose} ${x.freq}`).join('; ')||'none'}
-Allergies: ${m.allergies.join(', ')||'none'}
+Medications on file: ${[...state.allMedicines.filter(x => x.mid === m.id && x.active), ...m.medications].map(x=>[x.name, x.dose, x.freq].filter(Boolean).join(' ')).join('; ')||'none recorded (ask, do not assume none)'}
+Allergies on file: ${m.allergies.join(', ')||'none recorded (ask, do not assume none)'}
 Vitals: BP ${m.bp} | Sugar ${m.sugar} | HbA1c ${m.hba1c} | Vit D ${m.vd} | BMI ${m.bmi||'?'}
 Goals: ${m.goals.join('; ')||'none set'}
 Location: India (Bangalore context)
@@ -2075,19 +2104,21 @@ ${recentDocs?`\nUploaded documents:\n${recentDocs}`:'\nNo uploaded documents yet
 
 Style: Warm, practical, 2-4 short paragraphs max. Plain English. Indian food/brand context. 🌿 for Ayurvedic tips. Always recommend doctor for treatment changes.`;
 
-  state.chatMsgs.push({ role: 'user', content: text });
+  const msgs = state.chatMsgs; // replies go to this person's chat even if the user switches away
+  msgs.push({ role: 'user', content: text });
   setState({ chatLoading: true });
   scrollChatToBottom();
   try {
     const res = await fetch(AI_ENDPOINT, {
       method: 'POST', headers: AI_HEADERS,
-      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 1000, system: SYSTEM, messages: state.chatMsgs.map(x => ({ role: x.role, content: x.content })) })
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 1000, system: SYSTEM, messages: msgs.map(x => ({ role: x.role, content: x.content })) })
     });
     const d = await res.json();
-    state.chatMsgs.push({ role: 'assistant', content: d.content?.[0]?.text || 'Sorry, please try again.' });
+    msgs.push({ role: 'assistant', content: d.content?.[0]?.text || 'Sorry, please try again.' });
   } catch {
-    state.chatMsgs.push({ role: 'assistant', content: 'Connection error. Please retry.' });
+    msgs.push({ role: 'assistant', content: 'Connection error. Please retry.' });
   }
+  if (state.chatMsgs !== msgs) return;
   setState({ chatLoading: false });
   scrollChatToBottom();
 }
@@ -2235,6 +2266,7 @@ function renderMemberEditor() {
         ${f('Blood pressure','bp','e.g. 120/80')}
         ${f('HbA1c','hba1c','e.g. 5.6')}
         <div class="col-span-2">${f('Conditions (comma-separated)','conditionsText','Hypertension, Diabetes')}</div>
+        <div class="col-span-2">${f('Allergies (comma-separated)','allergiesText','Penicillin')}</div>
       </div>
       <div class="flex gap-3 mt-5">
         <button data-action="close-member-editor" class="flex-1 py-3 border border-stone-200 rounded-xl text-sm font-bold text-stone-500">Cancel</button>
@@ -2643,7 +2675,7 @@ function currentComparison() {
 function comparisonPlainText() {
   const c = currentComparison(); if (!c) return '';
   const pad = (s, n) => (String(s) + ' '.repeat(n)).slice(0, n);
-  let t = `LFT comparison — ${c.m.name}\n`;
+  let t = `Lab comparison — ${c.m.name}\n`;
   t += `${fmtDate(c.RA.date)}  vs  ${fmtDate(c.RB.date)}\n\n`;
   t += `${pad('Parameter',18)} ${pad(fmtDate(c.RA.date),9)} ${pad(fmtDate(c.RB.date),9)} ref\n`;
   c.rows.forEach(r => {
@@ -3179,7 +3211,7 @@ function renderHeader() {
 
 function renderPageContent() {
   // Per-person pages need a selected member. In Whole-Family view, prompt to pick one (Option A).
-  const perPersonPages = ['dashboard', 'healthplan', 'dailylog', 'metrics', 'trends', 'medicines'];
+  const perPersonPages = ['dashboard', 'healthplan', 'dailylog', 'metrics', 'trends', 'medicines', 'aidoctor'];
   if (state.familyView && perPersonPages.includes(state.page)) {
     return renderPickPerson();
   }
@@ -3203,7 +3235,7 @@ function renderPageContent() {
 }
 
 function renderPickPerson() {
-  const pageLabel = { dashboard: 'Dashboard', healthplan: 'Health Plan', dailylog: 'Daily Log', metrics: 'Metrics' }[state.page] || 'This view';
+  const pageLabel = { dashboard: 'Dashboard', healthplan: 'Health Plan', dailylog: 'Daily Log', metrics: 'Metrics', trends: 'Compare Reports', medicines: 'Medicines', aidoctor: 'AI Doctor' }[state.page] || 'This view';
   return `<div class="fade-in max-w-md mx-auto pt-8 text-center">
     <div class="w-14 h-14 rounded-2xl mx-auto flex items-center justify-center mb-4" style="background:${C.teal}1a">${iconHtml('users',26,'')}</div>
     <h1 class="text-xl font-bold text-stone-900">${pageLabel} is per person</h1>
@@ -3250,7 +3282,7 @@ function render() {
   const root = document.getElementById('root');
   if (state.authLoading) {
     root.innerHTML = `<div class="min-h-screen bg-stone-50 flex items-center justify-center"><div class="text-center"><div class="w-12 h-12 rounded-2xl mx-auto mb-3 flex items-center justify-center" style="background:${C.teal}">${iconHtml('heart',24,'text-white')}</div>${spinnerHtml(24)}<p class="text-stone-400 text-sm mt-3">Loading HealthHub…</p></div></div>`;
-  } else if (!state.session) {
+  } else if (!state.session || state.authMode === 'newpw') {
     root.innerHTML = renderAuthScreen();
   } else if (state.membersLoading) {
     root.innerHTML = `<div class="min-h-screen bg-stone-50 flex items-center justify-center"><div class="text-center">${spinnerHtml(28)}<p class="text-stone-400 text-sm mt-3">Loading your profile…</p></div></div>`;
@@ -3390,7 +3422,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'open-member-edit': {
       const mem = memberById(el.dataset.id);
-      if (mem) setState({ memberEditor: { id: mem.id, name: mem.name, role: mem.role, age: mem.age, gender: mem.gender, blood: mem.blood, height: mem.height, weight: mem.weight, bp: mem.bp==='—'?'':mem.bp, hba1c: mem.hba1c==='—'?'':mem.hba1c, conditionsText: (mem.conditions||[]).join(', ') }, memberMenuFor: null });
+      if (mem) setState({ memberEditor: { id: mem.id, name: mem.name, role: mem.role, age: mem.age, gender: mem.gender, blood: mem.blood, height: mem.height, weight: mem.weight, bp: mem.bp==='—'?'':mem.bp, hba1c: mem.hba1c==='—'?'':mem.hba1c, conditionsText: (mem.conditions||[]).join(', '), allergiesText: (mem.allergies||[]).join(', ') }, memberMenuFor: null });
       break;
     }
     case 'close-member-editor':
@@ -3645,18 +3677,21 @@ document.addEventListener('click', async (e) => {
 
 // Click handlers that need direct binding after render (buttons identified by id, since they need .value reads)
 document.addEventListener('click', async (e) => {
-  if (e.target.id === 'auth-submit') handleAuthSubmit();
-  if (e.target.id === 'ob-save') handleOnboardingSave();
-  if (e.target.id === 'am-save') handleAddMemberSave();
-  if (e.target.id === 'me-save') handleSaveMember();
-  if (e.target.id === 'fu-save') handleSaveFollowup();
-  if (e.target.id === 'man-save') handleSaveManual();
-  if (e.target.id === 'med-save') handleSaveMedicine();
-  if (e.target.id === 'doc-save') handleSaveDoctor();
-  if (e.target.id === 'dl-save') handleSaveDailyLog();
-  if (e.target.id === 'metric-save') handleSaveMetric();
-  if (e.target.id === 'ep-save') handleSaveEpisode();
-  if (e.target.id === 'chat-send') {
+  // closest(): a tap often lands on the icon inside the button, not the button itself
+  const btn = e.target.closest('button[id]');
+  if (!btn || btn.disabled) return;
+  if (btn.id === 'auth-submit') handleAuthSubmit();
+  if (btn.id === 'ob-save') handleOnboardingSave();
+  if (btn.id === 'am-save') handleAddMemberSave();
+  if (btn.id === 'me-save') handleSaveMember();
+  if (btn.id === 'fu-save') handleSaveFollowup();
+  if (btn.id === 'man-save') handleSaveManual();
+  if (btn.id === 'med-save') handleSaveMedicine();
+  if (btn.id === 'doc-save') handleSaveDoctor();
+  if (btn.id === 'dl-save') handleSaveDailyLog();
+  if (btn.id === 'metric-save') handleSaveMetric();
+  if (btn.id === 'ep-save') handleSaveEpisode();
+  if (btn.id === 'chat-send') {
     const input = document.getElementById('chat-input');
     if (input && input.value.trim()) { const text = input.value; input.value = ''; sendChatMessage(text); }
   }
@@ -3763,7 +3798,9 @@ function captureManualFields() {
 //  MEMBER / RECORD / LOG ACTIONS
 // ─────────────────────────────────────────
 async function switchMember(memberId) {
-  setState({ currentId: memberId, records: [], logs: [], metrics: [], episodes: [], openEpisodeId: null });
+  // A chat belongs to one person: never carry it over to someone else
+  const chat = memberId === state.currentId ? {} : { chatMsgs: [], chatLoading: false };
+  setState({ currentId: memberId, records: [], logs: [], metrics: [], episodes: [], openEpisodeId: null, ...chat });
   await loadMemberData(memberId);
 }
 async function loadMemberData(memberId) {
@@ -3794,7 +3831,9 @@ async function handleDeleteRecord(id) {
   if (!confirm('Delete this record?')) return;
   setState({ recordDeleting: id });
   try {
+    const filePath = anyRecord(id)?.filePath;
     await db.deleteRecord(id);
+    if (filePath) await db.deleteFiles([filePath]);
     await loadFamilyData();
     setState({
       records: state.records.filter(r => r.id !== id),
@@ -3976,7 +4015,7 @@ async function handleSaveMember() {
     name, role: val('role') || 'Family', gender: val('gender') || 'Female',
     age: val('age') ? +val('age') : null, blood: val('blood'),
     height: val('height') ? +val('height') : null, weight: val('weight') ? +val('weight') : null,
-    bp: val('bp'), hba1c: val('hba1c'), conditions: splitList(val('conditionsText')),
+    bp: val('bp'), hba1c: val('hba1c'), conditions: splitList(val('conditionsText')), allergies: splitList(val('allergiesText')),
   };
   setState({ memberSaving: true });
   try {
@@ -4063,7 +4102,7 @@ async function handleSaveFollowup() {
   setState({ followupSaving: true });
   try {
     if (ed.id) {
-      await db.updateFollowup(ed.id, { title, kind: val('kind'), dueDate: dueDate || null, notes: (val('notes') || '').trim() });
+      await db.updateFollowup(ed.id, { mid, title, kind: val('kind'), dueDate: dueDate || null, notes: (val('notes') || '').trim() });
     } else {
       await db.addFollowup(state.session.user.id, { mid, title, kind: val('kind') || 'review', dueDate: dueDate || null, dateSource: 'explicit', notes: (val('notes') || '').trim() });
     }
@@ -4116,7 +4155,9 @@ async function handleDeleteMember(id) {
   const recCount = state.allRecords.filter(r => r.mid === id).length;
   if (!confirm(`Permanently delete ${mem.name} and ALL their data (${recCount} record${recCount!==1?'s':''}, threads, follow-ups)? This cannot be undone.`)) return;
   try {
+    const files = state.allRecords.filter(r => r.mid === id && r.filePath).map(r => r.filePath);
     await db.deleteMember(id);
+    await db.deleteFiles(files);
     await Promise.all([reloadMembers(), loadFamilyData()]);
     const patch = { memberMenuFor: null };
     if (!state.familyView && state.currentId === id) patch.familyView = true;
@@ -4136,11 +4177,14 @@ async function initApp() {
   supabaseClient.auth.onAuthStateChange((event, session) => {
     const wasLoggedIn = !!state.session;
     state.session = session;
+    if (event === 'PASSWORD_RECOVERY') state.authMode = 'newpw'; // arrived from the reset email
     if (!wasLoggedIn && session) {
       loadMembersForSession(session);
     }
     if (!session) {
-      setState({ members: [], currentId: null, records: [], logs: [], metrics: [], chatMsgs: [] });
+      setState({ members: [], currentId: null, records: [], logs: [], metrics: [], chatMsgs: [], episodes: [],
+        allRecords: [], allEpisodes: [], allFollowups: [], allMedicines: [], allDoctors: [], homeInsights: null,
+        uploadModal: null, fileModal: null, compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
     }
     render();
   });

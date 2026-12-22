@@ -66,16 +66,25 @@ function medicineTimes(timing) {
 // The full set of reminders the phone should hold right now, worked out from saved data.
 function plannedNotifications() {
   const who = mid => state.members.find(x => x.id === mid && !x.archived);
-  const meds = state.allMedicines.filter(x => x.active && who(x.mid)).flatMap(x => medicineTimes(x.timing).map(t => ({
-    title: `Medicine for ${who(x.mid).name.split(' ')[0]}`, body: `${x.name}${x.dose ? ' · ' + x.dose : ''}`,
-    schedule: { on: t, allowWhileIdle: true },
-  })));
+  const ongoing = [], dated = [];
+  state.allMedicines.filter(x => isCurrentMed(x) && who(x.mid)).forEach(x => medicineTimes(x.timing).forEach(t => {
+    const n = { title: `Medicine for ${who(x.mid).name.split(' ')[0]}`, body: `${x.name}${x.dose ? ' · ' + x.dose : ''}` };
+    if (!x.endDate) { ongoing.push({ ...n, schedule: { on: t, allowWhileIdle: true } }); return; }
+    // A course with a last day gets separate dated reminders, so they stop on time even if
+    // the app is never opened again. Topped up on each load, 30 days ahead at most.
+    for (let i = 0; i < 30; i++) {
+      const at = new Date(); at.setDate(at.getDate() + i); at.setHours(t.hour, t.minute, 0, 0);
+      if (localISO(at) > x.endDate) break;
+      if (at > new Date()) dated.push({ ...n, schedule: { at, allowWhileIdle: true } });
+    }
+  }));
   const fus = state.allFollowups.filter(f => f.status === 'pending' && f.dueDate && who(f.mid))
     .map(f => ({ title: `Due today for ${who(f.mid).name.split(' ')[0]}`, body: f.title, schedule: { at: new Date(f.dueDate + 'T09:00:00') } }))
-    .filter(n => n.schedule.at > new Date())
-    .sort((a, b) => a.schedule.at - b.schedule.at);
+    .filter(n => n.schedule.at > new Date());
+  dated.push(...fus);
+  dated.sort((a, b) => a.schedule.at - b.schedule.at);
   // iOS keeps at most 64 pending notifications per app
-  return [...meds, ...fus].slice(0, 60).map((n, i) => ({ id: i + 1, ...n }));
+  return [...ongoing, ...dated].slice(0, 60).map((n, i) => ({ id: i + 1, ...n }));
 }
 // Replace everything pending with the current plan. Runs after every data load, so edits,
 // AI-added items, deletions and changes made on another device are all picked up.
@@ -375,15 +384,15 @@ const db = {
   async getAllMedicines(userId) {
     const { data, error } = await supabaseClient.from('medicines').select('*').eq('owner_id', userId).order('created_at', { ascending: false });
     if (error) throw error;
-    return data.map(m => ({ id:m.id, mid:m.member_id, name:m.name, dose:m.dose, freq:m.freq, timing:m.timing, purpose:m.purpose, active:m.active!==false, sourceRecordId:m.source_record_id }));
+    return data.map(m => ({ id:m.id, mid:m.member_id, name:m.name, dose:m.dose, freq:m.freq, timing:m.timing, purpose:m.purpose, active:m.active!==false, endDate:m.end_date||null, sourceRecordId:m.source_record_id }));
   },
   async addMedicine(userId, m) {
-    const { data, error } = await supabaseClient.from('medicines').insert([{ owner_id:userId, member_id:m.mid, name:m.name, dose:m.dose||null, freq:m.freq||null, timing:m.timing||null, purpose:m.purpose||null, active:true, source_record_id:m.sourceRecordId||null }]).select().single();
+    const { data, error } = await supabaseClient.from('medicines').insert([{ owner_id:userId, member_id:m.mid, name:m.name, dose:m.dose||null, freq:m.freq||null, timing:m.timing||null, purpose:m.purpose||null, active:true, source_record_id:m.sourceRecordId||null, ...(m.endDate ? { end_date:m.endDate } : {}) }]).select().single();
     if (error) throw error;
     return { id:data.id, mid:m.mid, name:m.name, dose:m.dose, freq:m.freq, timing:m.timing, purpose:m.purpose, active:true };
   },
   async updateMedicine(id, patch) {
-    const upd = {}; const map = { name:'name', dose:'dose', freq:'freq', timing:'timing', purpose:'purpose', active:'active' };
+    const upd = {}; const map = { name:'name', dose:'dose', freq:'freq', timing:'timing', purpose:'purpose', active:'active', endDate:'end_date', sourceRecordId:'source_record_id' };
     for (const k in patch) if (map[k]) upd[map[k]] = patch[k];
     const { error } = await supabaseClient.from('medicines').update(upd).eq('id', id);
     if (error) throw error;
@@ -1106,27 +1115,35 @@ async function saveUploadRecord(memberId) {
         });
       } catch (e) { /* non-fatal */ }
     }
-    // If the AI extracted medications, add them to this member's medicine list (dedupe by name)
+    // Add AI-read medicines to this member's list; a changed dose is put to the user, never skipped
+    const medChanges = [];
+    let medsFailed = false;
     if (Array.isArray(ext.medications) && ext.medications.length) {
       try {
-        const existing = (state.allMedicines || []).filter(x => x.mid === memberId).map(x => (x.name||'').toLowerCase().trim());
+        const mine = state.allMedicines.filter(x => x.mid === memberId && isCurrentMed(x));
+        const added = new Set();
         for (const med of ext.medications) {
-          const nm = (med.name || '').trim();
-          if (!nm || existing.includes(nm.toLowerCase())) continue;
-          await db.addMedicine(state.session.user.id, {
-            mid: memberId, name: nm, dose: med.dose || null, freq: med.freq || null,
-            timing: med.duration || null, purpose: med.purpose || null, sourceRecordId: saved.id,
-          });
-          existing.push(nm.toLowerCase());
+          const nm = (med.name || '').trim(), key = medKey(nm);
+          if (!nm || added.has(key + medStrength(med))) continue;
+          added.add(key + medStrength(med));
+          const endDate = courseEndDate(rec.date, med.duration);
+          const next = { name: nm, dose: med.dose || null, freq: med.freq || null, timing: endDate ? null : (med.duration || null), purpose: med.purpose || null, endDate, sourceRecordId: saved.id };
+          const same = mine.filter(x => medKey(x.name) === key);
+          if (!same.length) { await db.addMedicine(state.session.user.id, { mid: memberId, ...next }); continue; }
+          if (same.some(x => !medDiffers(x, next))) continue; // already on the list
+          // An older prescription added late must not question today's dose
+          const srcDate = same[0].sourceRecordId ? anyRecord(same[0].sourceRecordId)?.date : null;
+          if (srcDate && srcDate > rec.date) continue;
+          medChanges.push({ id: same[0].id, mid: memberId, date: rec.date, next });
         }
-      } catch (e) { /* non-fatal */ }
+      } catch (e) { console.error(e); medsFailed = true; }
     }
     // Switch active profile to the filed member so its episodes are in context for threading
     if (memberId !== state.currentId) { await switchMember(memberId); }
     // Refresh family-wide records so the Records page shows the new doc immediately
     await loadFamilyData();
-    setState({ records: [saved, ...state.records.filter(r => r.id !== saved.id)], uploadModal: null });
-    showToast(`"${saved.title}" saved ✓`);
+    setState({ records: [saved, ...state.records.filter(r => r.id !== saved.id)], uploadModal: null, medChanges });
+    showToast(medsFailed ? 'Record saved, but check Medicines: some were not added' : `"${saved.title}" saved ✓`);
     // AI proposes a thread: match against existing episodes, else propose new from diagnosis
     proposeEpisodeForRecord(saved, ext);
   } catch (e) {
@@ -2188,7 +2205,7 @@ async function sendChatMessage(text) {
   const SYSTEM = `You are a warm AI health assistant (not a doctor).
 Patient: ${m.name}, ${m.age}y ${m.gender||''}, Blood: ${m.blood||'unknown'}
 Conditions: ${m.conditions.join(', ')||'none specified'}
-Medications on file: ${[...state.allMedicines.filter(x => x.mid === m.id && x.active), ...m.medications].map(x=>[x.name, x.dose, x.freq].filter(Boolean).join(' ')).join('; ')||'none recorded (ask, do not assume none)'}
+Medications on file: ${[...state.allMedicines.filter(x => x.mid === m.id && isCurrentMed(x)), ...m.medications].map(x=>[x.name, x.dose, x.freq].filter(Boolean).join(' ')).join('; ')||'none recorded (ask, do not assume none)'}
 Allergies on file: ${m.allergies.join(', ')||'none recorded (ask, do not assume none)'}
 Vitals: BP ${m.bp} | Sugar ${m.sugar} | HbA1c ${m.hba1c} | Vit D ${m.vd} | BMI ${m.bmi||'?'}
 Goals: ${m.goals.join('; ')||'none set'}
@@ -2858,6 +2875,84 @@ ${lines}`;
 // ═════════════════════════════════════════
 //  MEDICINES  (per-person list + reminders)
 // ═════════════════════════════════════════
+const localISO = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+// Being taken now: not stopped, and not past its last day
+function isCurrentMed(x) { return x.active && (!x.endDate || x.endDate >= localISO()); }
+
+// Last day of a course: "5 days" from the prescription date. Null when the length is unclear
+// ("till review", "5-7 days"), because ending a medicine early by guesswork is unsafe.
+function courseEndDate(startISO, duration) {
+  const m = /^\s*(?:for|x|×)?\s*(\d{1,3})\s*(days?|weeks?|wks?|months?)\s*$/i.exec(duration || '');
+  if (!m || !+m[1] || !/^\d{4}-\d{2}-\d{2}$/.test(startISO || '')) return null;
+  const [y, mo, d] = startISO.split('-').map(Number), n = +m[1], unit = m[2][0].toLowerCase();
+  const end = unit === 'm' ? new Date(y, mo - 1 + n, d) : new Date(y, mo - 1, d + n * (unit === 'w' ? 7 : 1));
+  end.setDate(end.getDate() - 1);
+  return localISO(end);
+}
+// "Tab. Metformin 500 mg" and "METFORMIN" are the same medicine
+function medKey(name) {
+  return (name || '').toLowerCase()
+    .replace(/\b(tab|tablet|cap|capsule|syp|syrup|inj|injection)s?\b\.?/g, ' ')
+    .replace(/\d+(\.\d+)?\s*(mg|mcg|µg|g|ml|iu|units?|%)(?![a-z])/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+function medStrength(x) {
+  const m = `${x.name || ''} ${x.dose || ''}`.toLowerCase().match(/\d+(\.\d+)?\s*(mg|mcg|µg|g|ml|iu|units?|%)(?![a-z])/g);
+  return m ? [...new Set(m.map(v => v.replace(/\s/g, '')))].sort().join('+') : null;
+}
+function timesPerDay(freq) {
+  const f = (freq || '').toLowerCase();
+  const grid = f.match(/\b([0-3])\s*-\s*([0-3])\s*-\s*([0-3])(?:\s*-\s*([0-3]))?\b/);
+  if (grid) return grid.slice(1).filter(v => v && v !== '0').length;
+  if (/week|month|alternate|sos|needed/.test(f)) return null;
+  if (/\b(qid|four times)\b/.test(f)) return 4;
+  if (/\b(tds|tid|thrice|three times)\b/.test(f)) return 3;
+  if (/\b(bd|bid|twice|two times)\b/.test(f)) return 2;
+  if (/\b(od|once|hs|daily)\b/.test(f)) return 1;
+  return null;
+}
+// Only report differences both sides actually state, so wording ("BD" / "twice a day") never alarms
+function medDiffers(oldMed, newMed) {
+  const a = medStrength(oldMed), b = medStrength(newMed), x = timesPerDay(oldMed.freq), y = timesPerDay(newMed.freq);
+  return !!((a && b && a !== b) || (x !== null && y !== null && x !== y));
+}
+const medLine = x => [x.dose, x.freq].filter(Boolean).join(' · ') || 'No dose noted';
+
+function renderMedChange() {
+  const c = state.medChanges?.[0]; if (!c) return '';
+  const cur = state.allMedicines.find(x => x.id === c.id); const who = memberById(c.mid);
+  if (!cur) return '';
+  return `<div class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-end md:items-center justify-center">
+    <div class="bg-white w-full md:max-w-md rounded-t-3xl md:rounded-2xl p-6 shadow-2xl">
+      <h3 class="font-bold text-stone-900 text-lg">${esc(cur.name)} looks different</h3>
+      <p class="text-sm text-stone-500 mt-1 mb-4">The new prescription for ${esc(who?.name.split(' ')[0] || '')} doesn't match the medicine list. AI can misread doses, so check the paper first.</p>
+      <div class="grid grid-cols-2 gap-3 mb-5">
+        <div class="bg-stone-50 rounded-xl p-3"><p class="text-xs font-bold text-stone-400">On the list now</p><p class="text-sm font-bold text-stone-800 mt-1">${esc(cur.name)}</p><p class="text-sm text-stone-600">${esc(medLine(cur))}</p></div>
+        <div class="bg-amber-50 rounded-xl p-3"><p class="text-xs font-bold text-amber-700">New prescription, ${fmtDate(c.date)}</p><p class="text-sm font-bold text-stone-800 mt-1">${esc(c.next.name)}</p><p class="text-sm text-stone-600">${esc(medLine(c.next))}</p></div>
+      </div>
+      <div class="space-y-2">
+        <button data-action="medchange" data-choice="update" class="w-full py-3 text-white rounded-xl text-sm font-bold" style="background:${C.teal}">Change to the new one</button>
+        <button data-action="medchange" data-choice="keep" class="w-full py-3 border border-stone-200 rounded-xl text-sm font-bold text-stone-600">Keep what's on the list</button>
+        <button data-action="medchange" data-choice="both" class="w-full py-3 border border-stone-200 rounded-xl text-sm font-bold text-stone-600">Takes both</button>
+      </div>
+    </div>
+  </div>`;
+}
+async function handleMedChange(choice) {
+  const c = state.medChanges?.[0]; if (!c || state.medChangeSaving) return;
+  state.medChangeSaving = true;
+  try {
+    if (choice === 'update') {
+      // Old clock times may be wrong for the new dose, so they are cleared, not carried over
+      await db.updateMedicine(c.id, { ...c.next, timing: c.next.timing || null });
+    } else if (choice === 'both') await db.addMedicine(state.session.user.id, { mid: c.mid, ...c.next });
+    await loadFamilyData();
+    setState({ medChanges: state.medChanges.slice(1) });
+    if (choice === 'update') showToast('Updated ✓ Set reminder times again in Medicines');
+  } catch (e) { showToast('Could not save — try again'); }
+  finally { state.medChangeSaving = false; }
+}
+
 function medReminderUrl(med, member) {
   const today = new Date();
   const start = `${today.getFullYear()}${String(today.getMonth()+1).padStart(2,'0')}${String(today.getDate()).padStart(2,'0')}`;
@@ -2870,7 +2965,8 @@ function medReminderUrl(med, member) {
 
 function renderMedicines() {
   const m = currentMember();
-  const meds = state.allMedicines.filter(x => x.mid === state.currentId && x.active);
+  const mine = state.allMedicines.filter(x => x.mid === state.currentId);
+  const meds = mine.filter(isCurrentMed), finished = mine.filter(x => !isCurrentMed(x));
   const body = meds.length === 0
     ? `<div class="text-center py-16 text-stone-400">${iconHtml('pill',36,'mx-auto mb-3 opacity-30')}<p class="font-semibold">No medicines yet</p><p class="text-sm mt-1 max-w-xs mx-auto">Add ${esc(m.name.split(' ')[0])}'s medicines to keep a clear list and set daily reminders.</p><button data-action="medicine-add" class="mt-4 px-5 py-2.5 text-white rounded-xl text-sm font-bold inline-flex items-center gap-2 hover:opacity-90" style="background:${C.teal}">${iconHtml('plus',14)} Add Medicine</button></div>`
     : `<div class="space-y-2.5">${meds.map(md => `
@@ -2881,11 +2977,13 @@ function renderMedicines() {
               <p class="font-bold text-stone-900 text-sm">${esc(md.name)}${md.dose?` · ${esc(md.dose)}`:''}</p>
               <p class="text-xs text-stone-500 mt-0.5">${[md.freq,md.timing].filter(Boolean).map(esc).join(' · ')||'No schedule set'}</p>
               ${md.purpose?`<p class="text-xs text-stone-400 mt-0.5">For: ${esc(md.purpose)}</p>`:''}
+              ${md.endDate?`<p class="text-xs font-semibold text-amber-700 mt-0.5">Last day: ${fmtDate(md.endDate)}</p>`:''}
             </div>
             <button data-action="medicine-edit" data-id="${md.id}" class="p-1.5 rounded-lg hover:bg-stone-100 text-stone-400">${iconHtml('pencil',14)}</button>
           </div>
           <div class="flex gap-2 mt-3 pl-13">
             <a href="${medReminderUrl(md, m)}" target="_blank" class="flex-1 py-1.5 rounded-lg text-xs font-bold border border-stone-200 text-stone-600 hover:bg-stone-50 text-center flex items-center justify-center gap-1">${iconHtml('bell',12)} Daily reminder</a>
+            <button data-action="medicine-stop" data-id="${md.id}" class="flex-1 py-1.5 rounded-lg text-xs font-bold border border-stone-200 text-stone-600">Finished</button>
             <button data-action="medicine-delete" data-id="${md.id}" class="px-3 py-1.5 rounded-lg text-xs font-bold border border-rose-200 text-rose-600 hover:bg-rose-50">${iconHtml('trash-2',12)}</button>
           </div>
         </div>`).join('')}</div>`;
@@ -2893,6 +2991,7 @@ function renderMedicines() {
     <div class="flex items-center justify-between mb-1"><h1 class="text-xl md:text-2xl font-bold text-stone-900">Medicines</h1>${meds.length?`<button data-action="medicine-add" class="flex items-center gap-2 px-3 py-2 text-white rounded-xl text-xs font-bold hover:opacity-90" style="background:${C.teal}">${iconHtml('plus',14)} Add</button>`:''}</div>
     <p class="text-xs text-stone-400 mb-4">${esc(m.name)} · ${meds.length} active</p>
     ${body}
+    ${finished.length ? `<p class="text-xs font-black text-stone-400 uppercase tracking-wider mt-6 mb-2">Finished</p><div class="space-y-2">${finished.map(x => `<div class="flex items-center gap-3 bg-stone-50 rounded-xl p-3"><div class="flex-1 min-w-0"><p class="text-sm font-semibold text-stone-500">${esc(x.name)}${x.dose?` · ${esc(x.dose)}`:''}</p>${x.endDate?`<p class="text-xs text-stone-400">Last day: ${fmtDate(x.endDate)}</p>`:''}</div><button data-action="medicine-restart" data-id="${x.id}" class="text-xs font-bold text-teal-600">Taking again</button></div>`).join('')}</div>` : ''}
   </div>`;
 }
 
@@ -2909,6 +3008,7 @@ function renderMedicineEditor() {
         ${f('timing','Timing','e.g. After food · 8am, 8pm')}
         <p class="text-xs text-stone-400 -mt-1">In the phone app, include clock times (8am, 8pm) to get a daily reminder at each one.</p>
         ${f('purpose','For (condition)','e.g. Diabetes')}
+        <div><label class="block text-xs font-bold text-stone-500 mb-1">Last day <span class="font-normal text-stone-400">(leave empty if ongoing)</span></label><input id="med-endDate" type="date" value="${ed.endDate||''}" class="w-full px-3 py-2.5 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-600"/></div>
       </div>
       <div class="flex gap-3 mt-5">
         ${isEdit?`<button data-action="medicine-delete" data-id="${ed.id}" class="py-3 px-4 border border-rose-200 text-rose-600 rounded-xl text-sm font-bold">${iconHtml('trash-2',15)}</button>`:''}
@@ -3037,7 +3137,7 @@ function renderHome() {
   </button>`;
 
   // Section 2: Medicines — top few active medicines across the family
-  const topMeds = state.allMedicines.filter(x => x.active).slice(0, 4);
+  const topMeds = state.allMedicines.filter(isCurrentMed).slice(0, 4);
   const medSection = `<button data-action="goto" data-page="medicines" class="w-full text-left bg-white rounded-2xl border border-stone-100 shadow-sm p-4 mb-5 block hover:shadow-md transition-shadow">
     <div class="flex items-center justify-between mb-3">
       <div class="flex items-center gap-2"><div class="w-8 h-8 rounded-lg flex items-center justify-center" style="background:${C.teal}1a">${iconHtml('pill',15,'')}</div><p class="font-bold text-stone-900 text-sm">Medicines</p></div>
@@ -3050,7 +3150,7 @@ function renderHome() {
         <p class="text-sm text-stone-700 flex-1 truncate">${esc(md.name)}${md.dose?` · ${esc(md.dose)}`:''}</p>
         <span class="text-xs text-stone-400 flex-shrink-0 truncate max-w-[35%]">${esc(md.freq||'')}</span>
       </div>`;
-    }).join('')}${state.allMedicines.filter(x=>x.active).length > 4?`<p class="text-xs text-stone-400 pt-1">+${state.allMedicines.filter(x=>x.active).length-4} more</p>`:''}</div>`}
+    }).join('')}${state.allMedicines.filter(isCurrentMed).length > 4?`<p class="text-xs text-stone-400 pt-1">+${state.allMedicines.filter(isCurrentMed).length-4} more</p>`:''}</div>`}
   </button>`;
 
   const flagsByMember = Object.fromEntries(members.map(mem => [mem.id, currentFlags(mem.id)]));
@@ -3359,7 +3459,7 @@ function renderMainApp() {
   // (fixes filing UI vanishing when upload completes from any page).
   const globalModals = `
     ${state.uploadModal ? renderUploadModal() : ''}
-    ${state.fileModal ? renderFileModal() : ''}
+    ${state.medChanges?.length ? renderMedChange() : state.fileModal ? renderFileModal() : ''}
     ${state.episodeEditor ? renderEpisodeEditor() : ''}
     ${state.memberEditor ? renderMemberEditor() : ''}
     ${state.followupEditor ? renderFollowupEditor() : ''}
@@ -3710,6 +3810,15 @@ document.addEventListener('click', async (e) => {
       await handleCompareInsight();
       break;
     // ── Medicines ──
+    case 'medchange':
+      await handleMedChange(el.dataset.choice);
+      break;
+    case 'medicine-stop':
+      await handleMedicineActive(el.dataset.id, false);
+      break;
+    case 'medicine-restart':
+      await handleMedicineActive(el.dataset.id, true);
+      break;
     case 'medicine-add':
       setState({ medicineEditor: { mid: state.currentId, name:'', dose:'', freq:'', timing:'', purpose:'' } });
       break;
@@ -4165,12 +4274,21 @@ async function handleSaveMedicine() {
   const name = val('name');
   if (!name) { showToast('Please enter a medicine name'); return; }
   const patch = { name, dose: val('dose'), freq: val('freq'), timing: val('timing'), purpose: val('purpose') };
+  const endDate = val('endDate') || null;
+  if (endDate !== (ed.endDate || null)) patch.endDate = endDate;
   try {
     if (ed.id) await db.updateMedicine(ed.id, patch);
     else await db.addMedicine(state.session.user.id, { ...patch, mid: ed.mid });
     await loadFamilyData();
     setState({ medicineEditor: null });
     showToast(ed.id ? 'Medicine updated ✓' : 'Medicine added ✓');
+  } catch (e) { showToast('Could not save — try again'); }
+}
+async function handleMedicineActive(id, active) {
+  try {
+    await db.updateMedicine(id, active ? { active: true, endDate: null } : { active: false });
+    await loadFamilyData();
+    showToast(active ? 'Back on the list ✓' : 'Moved to Finished ✓');
   } catch (e) { showToast('Could not save — try again'); }
 }
 async function handleDeleteMedicine(id) {
@@ -4324,7 +4442,7 @@ async function initApp() {
     if (!session) {
       setState({ members: [], currentId: null, records: [], logs: [], metrics: [], chatMsgs: [], episodes: [],
         allRecords: [], allEpisodes: [], allFollowups: [], allMedicines: [], allDoctors: [], homeInsights: null,
-        uploadModal: null, fileModal: null, compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
+        uploadModal: null, fileModal: null, medChanges: [], compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
       syncNotifications(); // signed out → clear this phone's reminders
     }
     render();

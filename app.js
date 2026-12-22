@@ -40,6 +40,61 @@ async function callAI(body) {
 const DELETE_ACCOUNT_ENDPOINT = `${SUPABASE_URL}/functions/v1/delete-account`;
 
 // ─────────────────────────────────────────
+//  LOCAL NOTIFICATIONS (native app only — safe no-ops on the plain website)
+//  Needs `npm install @capacitor/local-notifications` + `npx cap sync` once
+//  native projects exist (see DEPLOYMENT.md). Used globally via
+//  Capacitor.Plugins, same pattern as the ShareReceiver plugin — no bundler
+//  or import statement needed, matching this file's no-build-step design.
+// ─────────────────────────────────────────
+function notificationsAvailable() {
+  return !!(window.Capacitor?.isNativePlatform?.() && window.Capacitor.Plugins?.LocalNotifications);
+}
+// Clock times the user typed in a medicine's Timing field: "8am, 8pm", "08:00 · 20:30".
+// Anything else ("after food", "5 days") returns none. We never guess a time: a wrong
+// medicine reminder is worse than no reminder.
+function medicineTimes(timing) {
+  const out = new Map();
+  const re = /\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b|\b([01]?\d|2[0-3]):([0-5]\d)\b/gi;
+  let m;
+  while ((m = re.exec(timing || ''))) {
+    let hour = +(m[1] ?? m[4]); const minute = +(m[2] ?? m[5] ?? 0);
+    if (m[3]) { if (hour < 1 || hour > 12) continue; hour = hour % 12 + (m[3].toLowerCase() === 'pm' ? 12 : 0); }
+    if (minute < 60) out.set(hour * 60 + minute, { hour, minute });
+  }
+  return [...out.values()];
+}
+// The full set of reminders the phone should hold right now, worked out from saved data.
+function plannedNotifications() {
+  const who = mid => state.members.find(x => x.id === mid && !x.archived);
+  const meds = state.allMedicines.filter(x => x.active && who(x.mid)).flatMap(x => medicineTimes(x.timing).map(t => ({
+    title: `Medicine for ${who(x.mid).name.split(' ')[0]}`, body: `${x.name}${x.dose ? ' · ' + x.dose : ''}`,
+    schedule: { on: t, allowWhileIdle: true },
+  })));
+  const fus = state.allFollowups.filter(f => f.status === 'pending' && f.dueDate && who(f.mid))
+    .map(f => ({ title: `Due today for ${who(f.mid).name.split(' ')[0]}`, body: f.title, schedule: { at: new Date(f.dueDate + 'T09:00:00') } }))
+    .filter(n => n.schedule.at > new Date())
+    .sort((a, b) => a.schedule.at - b.schedule.at);
+  // iOS keeps at most 64 pending notifications per app
+  return [...meds, ...fus].slice(0, 60).map((n, i) => ({ id: i + 1, ...n }));
+}
+// Replace everything pending with the current plan. Runs after every data load, so edits,
+// AI-added items, deletions and changes made on another device are all picked up.
+let notifSync = Promise.resolve();
+function syncNotifications() {
+  if (!notificationsAvailable()) return notifSync;
+  notifSync = notifSync.then(async () => {
+    const LN = window.Capacitor.Plugins.LocalNotifications;
+    const plan = state.session ? plannedNotifications() : [];
+    const { notifications: old } = await LN.getPending();
+    if (old.length) await LN.cancel({ notifications: old.map(n => ({ id: n.id })) });
+    if (!plan.length) return;
+    const perm = await LN.requestPermissions();
+    if (perm.display === 'granted') await LN.schedule({ notifications: plan });
+  }).catch(e => console.error('Reminder sync failed', e));
+  return notifSync;
+}
+
+// ─────────────────────────────────────────
 //  GLOBAL STATE
 // ─────────────────────────────────────────
 let state = {
@@ -73,7 +128,7 @@ let state = {
   allFollowups: [],           // family-wide follow-ups (dated next-actions)
   allMedicines: [],           // family-wide medicines
   allDoctors: [],             // family-wide doctors directory
-  homeInsights: null,         // { content: {weeklyTip, members:[{mid,note,precautions}]}, generatedAt }
+  homeInsights: null,         // { content: {members:[{mid,note,precautions}]}, generatedAt }
   homeGenerating: false,
   medicineEditor: null,       // add/edit medicine modal
   doctorEditor: null,         // add/edit doctor modal
@@ -2852,6 +2907,7 @@ function renderMedicineEditor() {
         ${f('name','Medicine name *','e.g. Metformin')}
         <div class="grid grid-cols-2 gap-3">${f('dose','Dose','e.g. 500mg')}${f('freq','Frequency','e.g. Twice a day')}</div>
         ${f('timing','Timing','e.g. After food · 8am, 8pm')}
+        <p class="text-xs text-stone-400 -mt-1">In the phone app, include clock times (8am, 8pm) to get a daily reminder at each one.</p>
         ${f('purpose','For (condition)','e.g. Diabetes')}
       </div>
       <div class="flex gap-3 mt-5">
@@ -2940,6 +2996,15 @@ function renderDoctorEditor() {
 // ═════════════════════════════════════════
 //  HOME  (weekly AI health card + family precautions + quick links)
 // ═════════════════════════════════════════
+// Tests whose LATEST reading is out of range for this person. An old abnormal value that
+// has since come back to normal is not a current flag.
+function currentFlags(memberId) {
+  return computeAllTests(memberId).filter(t => {
+    const hasRange = t.latest.range.low != null || t.latest.range.high != null;
+    const out = (t.latest.range.high != null && t.latest.value > t.latest.range.high) || (t.latest.range.low != null && t.latest.value < t.latest.range.low);
+    return hasRange ? out : ['high', 'low', 'critical'].includes(t.latest.status);
+  }).map(t => t.canon);
+}
 function daysSince(iso) { if (!iso) return Infinity; return Math.floor((Date.now() - new Date(iso).getTime()) / 86400000); }
 
 function renderHome() {
@@ -2988,6 +3053,9 @@ function renderHome() {
     }).join('')}${state.allMedicines.filter(x=>x.active).length > 4?`<p class="text-xs text-stone-400 pt-1">+${state.allMedicines.filter(x=>x.active).length-4} more</p>`:''}</div>`}
   </button>`;
 
+  const flagsByMember = Object.fromEntries(members.map(mem => [mem.id, currentFlags(mem.id)]));
+  const flaggedCount = members.filter(mem => flagsByMember[mem.id].length).length;
+
   const memberCards = members.map(mem => {
     const mi = content?.members?.find(x => x.mid === mem.id);
     const stable = mem.age ? milestonesForAge(mem.age) : [];
@@ -2996,6 +3064,7 @@ function renderHome() {
         <div class="w-10 h-10 rounded-full flex items-center justify-center text-white font-black flex-shrink-0" style="background:${mem.color}">${mem.avatar}</div>
         <div><p class="font-bold text-stone-900 text-sm">${esc(mem.name)}</p><p class="text-xs text-stone-400">${mem.age?`${mem.age}y · `:''}${esc(mem.role)}${(mem.conditions||[]).length?` · ${esc(mem.conditions.slice(0,2).join(', '))}`:''}</p></div>
       </div>
+      ${flagsByMember[mem.id].length ? `<p class="text-xs font-bold text-amber-700 bg-amber-50 rounded-lg px-2.5 py-1.5 mb-3">Out of range in latest reading: ${flagsByMember[mem.id].map(esc).join(', ')}</p>` : ''}
       ${mi?.note ? `<p class="text-sm text-stone-700 mb-3">${esc(mi.note)}</p>` : ''}
       ${mi?.precautions?.length ? `<div class="mb-3"><p class="text-xs font-black text-stone-400 uppercase tracking-wide mb-1.5">Worth watching, given their history</p><div class="space-y-1">${mi.precautions.map(p=>`<div class="flex items-start gap-1.5 text-xs text-stone-600"><span class="text-teal-500 mt-0.5">${iconHtml('circle-dot',10)}</span>${esc(p)}</div>`).join('')}</div></div>` : ''}
       ${stable.length ? `<div><p class="text-xs font-black text-stone-400 uppercase tracking-wide mb-1.5">${mem.age?`${mem.age >= 60 ? 'Age 60+' : mem.age >= 50 ? '50s' : mem.age >= 40 ? '40s' : mem.age >= 30 ? '30s' : 'Standard'} checklist`:'General checklist'}</p><div class="grid grid-cols-1 gap-1">${stable.map(s=>`<div class="flex items-start gap-1.5 text-xs text-stone-500"><span class="text-stone-300 mt-0.5">${iconHtml('check',10)}</span>${esc(s)}</div>`).join('')}</div></div>` : `<p class="text-xs text-stone-300">Add ${esc(mem.name.split(' ')[0])}'s age in Family settings to see age-appropriate checks.</p>`}
@@ -3003,22 +3072,22 @@ function renderHome() {
   }).join('');
 
   return `<div class="fade-in max-w-2xl">
-    <!-- Weekly tip banner (illustration-style, not a photo) -->
-    <div class="rounded-2xl p-5 mb-4 relative overflow-hidden" style="background:linear-gradient(135deg,${C.teal}15,${C.violet}12)">
-      <div class="flex items-start gap-3">
-        <div class="w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0" style="background:${C.teal}">${iconHtml('sparkles',20,'text-white')}</div>
-        <div class="flex-1 min-w-0">
-          <div class="flex items-center gap-2">
-            <p class="text-xs font-black uppercase tracking-wide" style="color:${C.teal}">Tip of the week</p>
-            ${state.homeGenerating?badgeHtml('Updating…','bg-white/60 text-stone-500'):''}
-          </div>
-          <p class="font-bold text-stone-900 mt-0.5">${content?.weeklyTip?.title ? esc(content.weeklyTip.title) : (state.homeGenerating ? "Putting together your family's weekly update…" : 'Tap refresh to generate your first weekly update')}</p>
-          ${content?.weeklyTip?.text ? `<p class="text-sm text-stone-600 mt-1">${esc(content.weeklyTip.text)}</p>` : ''}
-        </div>
-      </div>
-      <div class="flex items-center justify-between mt-3 pt-3 border-t border-stone-900/5">
-        <p class="text-xs text-stone-400">${insights ? `Updated ${staleDays===0?'today':staleDays===1?'yesterday':staleDays+' days ago'}` : 'Not generated yet'}</p>
-        <button data-action="refresh-home" ${state.homeGenerating?'disabled':''} class="flex items-center gap-1.5 text-xs font-bold hover:underline disabled:opacity-50" style="color:${C.teal}">${iconHtml('refresh-cw',12,state.homeGenerating?'animate-spin':'')} Refresh</button>
+    <!-- At-a-glance strip: replaces the old generic "Tip of the week" banner —
+         every number here is real and tappable, nothing decorative. -->
+    <div class="rounded-2xl p-4 mb-4 flex items-stretch gap-3" style="background:linear-gradient(135deg,${C.teal}12,${C.violet}0d)">
+      <button data-action="goto" data-page="upcoming" class="flex-1 text-left p-2.5 rounded-xl hover:bg-white/50 transition-colors">
+        <p class="text-2xl font-black ${dueCount?'text-rose-500':'text-stone-800'}">${dueCount}</p>
+        <p class="text-xs font-semibold text-stone-500">Due soon</p>
+      </button>
+      <div class="w-px bg-stone-900/10"></div>
+      <button data-action="show-family-cards" class="flex-1 text-left p-2.5 rounded-xl hover:bg-white/50 transition-colors">
+        <p class="text-2xl font-black ${flaggedCount?'text-amber-600':'text-stone-800'}">${flaggedCount}</p>
+        <p class="text-xs font-semibold text-stone-500">${flaggedCount===1?'Person':'People'} out of range</p>
+      </button>
+      <div class="w-px bg-stone-900/10"></div>
+      <div class="flex-1 p-2.5">
+        <p class="text-xs text-stone-400">${insights ? `Insights updated ${staleDays===0?'today':staleDays===1?'yesterday':staleDays+' days ago'}` : 'Not generated yet'}</p>
+        <button data-action="refresh-home" ${state.homeGenerating?'disabled':''} class="flex items-center gap-1.5 text-xs font-bold hover:underline disabled:opacity-50 mt-1" style="color:${C.teal}">${iconHtml('refresh-cw',12,state.homeGenerating?'animate-spin':'')} ${state.homeGenerating?'Updating…':'Refresh'}</button>
       </div>
     </div>
 
@@ -3027,7 +3096,7 @@ function renderHome() {
     ${medSection}
 
     <!-- Per-person precautions -->
-    <p class="text-xs font-black text-stone-400 uppercase tracking-wider mb-2">For your family</p>
+    <p id="family-cards" class="text-xs font-black text-stone-400 uppercase tracking-wider mb-2">For your family</p>
     <div class="space-y-3">${memberCards}</div>
     <p class="text-xs text-stone-300 text-center mt-4">General preventive-care information, personalized to what's on file — always confirm with a doctor.</p>
   </div>`;
@@ -3043,28 +3112,15 @@ async function generateHomeInsights() {
   if (!state.session || activeMembers().length === 0) return;
   setState({ homeGenerating: true });
   const members = activeMembers().map(mem => {
-    // Pull any currently out-of-range test names for this member (grounds the AI in real data)
-    const flags = [];
-    try {
-      const recs = state.allRecords.filter(r => r.mid === mem.id && r.extracted?.keyValues?.length);
-      const seen = {};
-      recs.forEach(r => r.extracted.keyValues.forEach(kv => {
-        if (kv.status === 'high' || kv.status === 'low' || kv.status === 'critical') {
-          const nm = kv.std || kv.name; if (nm && !seen[nm]) { seen[nm] = true; flags.push(nm); }
-        }
-      }));
-    } catch (e) {}
-    return { mid: mem.id, name: mem.name, age: mem.age || null, gender: mem.gender || null, conditions: mem.conditions || [], recentFlags: flags.slice(0,6) };
+    return { mid: mem.id, name: mem.name, age: mem.age || null, gender: mem.gender || null, conditions: mem.conditions || [], recentFlags: currentFlags(mem.id) };
   });
 
   const prompt = `You are a calm, encouraging family-health guide writing a weekly card for a caregiver in India managing multiple family members' health. For EACH person below, using ONLY their age, gender, known conditions, and recently-flagged lab values, write:
 - "note": one warm, encouraging sentence that still deals honestly with their real situation — acknowledge what's stable or going well if anything is, but do NOT minimize, soften, or omit any real flagged issue. Positive tone, complete substance — never positive by leaving something out.
 - "precautions": a COMPLETE list covering every recently-flagged value listed for this person (do not skip any), phrased constructively (e.g. "GGT and ALT are still elevated — worth a follow-up liver panel" rather than an alarming tone), plus 1-2 general preventive additions (yoga/walking/diet pattern, or a specific test) appropriate to their age/conditions. Never invent conditions they don't have. Never give drug names, dosages, or diagnoses.
 
-Also write ONE shared "weeklyTip": {"title": short catchy title, "text": one practical, general wellness tip (1-2 sentences) suitable for the whole family, India-appropriate (diet, movement, sleep, seasonal, or preventive-care awareness). Vary the theme each time — do not always pick the same topic.
-
 Respond with ONLY this JSON, no markdown, no commentary:
-{"weeklyTip":{"title":"","text":""},"members":[{"mid":"...","note":"...","precautions":["...","..."]}]}
+{"members":[{"mid":"...","note":"...","precautions":["...","..."]}]}
 
 Family:
 ${JSON.stringify(members, null, 0)}`;
@@ -3401,6 +3457,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'confirm-delete-account':
       await handleDeleteAccount();
+      break;
+    case 'show-family-cards':
+      document.getElementById('family-cards')?.scrollIntoView({ behavior: 'smooth' });
       break;
     case 'refresh-home':
       await generateHomeInsights();
@@ -3881,6 +3940,7 @@ async function loadFamilyData() {
       db.getHomeInsights(state.session.user.id).catch(() => null),
     ]);
     setState({ allRecords, allEpisodes, allFollowups, allMedicines, allDoctors, homeInsights });
+    syncNotifications();
   } catch (e) { console.error(e); }
 }
 // Look up a record family-wide (falls back to current-member list)
@@ -4265,6 +4325,7 @@ async function initApp() {
       setState({ members: [], currentId: null, records: [], logs: [], metrics: [], chatMsgs: [], episodes: [],
         allRecords: [], allEpisodes: [], allFollowups: [], allMedicines: [], allDoctors: [], homeInsights: null,
         uploadModal: null, fileModal: null, compareRepA: null, compareRepB: null, compareInsight: null, page: 'home', familyView: true });
+      syncNotifications(); // signed out → clear this phone's reminders
     }
     render();
   });

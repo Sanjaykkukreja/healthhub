@@ -60,8 +60,9 @@ so a stranger (or a bug, or a retry loop) can't run up your personal
 Anthropic bill. That's the `ai_usage` table + `check_and_increment_usage()`
 function in `schema-update-account-lifecycle.sql`.
 
-- Default: 150 AI scans/month per account — generous for real family use,
-  a real ceiling against abuse. Adjust the default in the SQL file before
+- Default: 40 AI requests per 7 days per account (documents, chat questions,
+  comparisons and the Home update each count as one). Refills in full 7 days
+  after the first request. Adjust the default in the SQL file before
   running it if you want a different number.
 - Enforced **server-side**, inside the `ai` Edge Function, before it ever
   calls Anthropic — not in app.js, which a technically-curious user could
@@ -74,41 +75,31 @@ public), this same table is exactly what a paid tier would raise the limit
 on — the metering infrastructure doesn't change, only whether `scans_limit`
 differs by plan. That decision can wait.
 
-## 4. What to actually do with these files
+## 4. What to do, in this order
 
-1. Run `schema-update-account-lifecycle.sql` in the Supabase SQL editor.
-   Check its verification query's output — every `owner_id`-referencing
-   table should show `delete_rule = CASCADE`. If any table doesn't, account
-   deletion won't fully clean that table and it needs the same
-   `on delete cascade` added before this is trustworthy.
-2. Deploy the new function: `supabase functions deploy delete-account`
-   (needs the Supabase CLI logged into your project — `supabase login` /
-   `supabase link` if you haven't already).
-3. **Add the quota check to your existing `ai` Edge Function** (its source
-   isn't in this repo, so this has to be a manual insert): right after you
-   authenticate the caller and before the Anthropic API call, add:
+**Before anything else:** in the Anthropic console, set a low monthly spend
+limit. The `ai` function that is live today accepts the public key printed in
+`config.js`, so anyone who finds it can spend your credit until step 3 is done.
 
-   ```ts
-   const { data: allowed, error: quotaErr } = await supabaseAdmin.rpc(
-     "check_and_increment_usage",
-     { p_owner_id: user.id },
-   );
-   if (quotaErr) {
-     return new Response(JSON.stringify({ error: "Usage check failed" }), { status: 500, headers: corsHeaders });
-   }
-   if (!allowed) {
-     return new Response(
-       JSON.stringify({ error: "Monthly AI scan limit reached. It resets next month, or raise the limit in Supabase." }),
-       { status: 429, headers: corsHeaders },
-     );
-   }
-   // ...existing Anthropic call goes here, unchanged
+1. Supabase → SQL Editor → paste all of `schema-update-account-lifecycle.sql`
+   → Run. In the results table every row should say `CASCADE`. If one does
+   not, stop and send me the table name.
+2. Supabase → Edge Functions → `ai` → copy the current code into a text file
+   on your computer, as a backup.
+3. Merge this pull request and wait for the green tick on GitHub, so the live
+   app starts sending each user's own login. **Do this before step 4**, or AI
+   features will stop until it is live.
+4. In a terminal, inside the repo folder:
+
    ```
+   supabase login
+   supabase link --project-ref oshuhhrvdmnsqvuavndu
+   supabase functions deploy ai
+   supabase functions deploy delete-account
+   ```
+5. Hard-refresh the app and upload one report. Settings should show 1 / 40.
+6. Test account deletion with a **throwaway** sign-up that has one uploaded
+   file, never your real account.
 
-   (`supabaseAdmin` = the service-role client your `ai` function already
-   creates to call Anthropic — reuse it; the RPC call needs service-role,
-   not anon, since the function runs `security definer` but is still called
-   through PostgREST's permission model.)
-4. In app.js, surface the 429 case in the upload-analysis error handling
-   (same place that already catches the "JSON Parse error" truncation case)
-   with a clear message instead of the generic failure text.
+If AI stops working after step 4, paste your backup from step 2 back in and
+deploy it.

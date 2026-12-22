@@ -8,8 +8,9 @@
 // service-role key, which must never reach client code (same reason the `ai`
 // function exists instead of calling Anthropic directly from app.js).
 //
-// What it does: verifies the caller's own access token, then deletes their
-// auth.users row. Every table was built with
+// What it does: verifies the caller's own access token, deletes their uploaded
+// documents (Supabase refuses to delete a user who still owns stored files, and
+// the database cascade never touches files), then deletes their auth.users row. Every table was built with
 // `owner_id uuid references auth.users on delete cascade`, so that one
 // delete cascades through family_members, medical_records, episodes,
 // followups, lab_values, medicines, doctors, home_insights, ai_usage and
@@ -50,6 +51,17 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_URL")!,
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     );
+    // Uploads live in one flat folder per user: <user id>/<timestamp>.<ext>
+    const bucket = adminClient.storage.from("medical-documents");
+    while (true) {
+      const { data: files, error: listErr } = await bucket.list(user.id, { limit: 100 });
+      if (listErr) throw listErr;
+      if (!files || files.length === 0) break;
+      const { data: removed, error: removeErr } = await bucket.remove(files.map((f) => `${user.id}/${f.name}`));
+      if (removeErr) throw removeErr;
+      if (!removed || removed.length === 0) throw new Error("Could not remove stored documents");
+    }
+
     const { error: deleteErr } = await adminClient.auth.admin.deleteUser(user.id);
     if (deleteErr) {
       return new Response(JSON.stringify({ error: deleteErr.message }), { status: 500, headers: corsHeaders });
@@ -57,6 +69,6 @@ Deno.serve(async (req) => {
 
     return new Response(JSON.stringify({ success: true }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
   } catch (e) {
-    return new Response(JSON.stringify({ error: String(e) }), { status: 500, headers: corsHeaders });
+    return new Response(JSON.stringify({ error: e instanceof Error ? e.message : "Delete failed" }), { status: 500, headers: corsHeaders });
   }
 });

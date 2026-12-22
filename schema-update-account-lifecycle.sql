@@ -16,11 +16,18 @@
 -- ─────────────────────────────────────────
 create table if not exists public.ai_usage (
   owner_id      uuid references auth.users on delete cascade primary key,
-  period_start  date not null default date_trunc('month', now())::date,
+  period_start  timestamptz not null default now(),   -- start of this user's current 7-day window
   scans_used    integer not null default 0,
-  scans_limit   integer not null default 150, -- generous for a family; raise/lower any time
+  scans_limit   integer not null default 40,          -- per 7 days; about the old 150/month, refilled weekly
   updated_at    timestamptz default now()
 );
+
+-- Safe if you already ran the earlier (monthly) version of this file: converts it.
+alter table public.ai_usage alter column period_start type timestamptz;
+alter table public.ai_usage alter column period_start set default now();
+alter table public.ai_usage alter column scans_limit set default 40;
+update public.ai_usage set scans_limit = 40 where scans_limit = 150;
+drop function if exists public.check_and_increment_usage(uuid, integer);
 
 alter table public.ai_usage enable row level security;
 
@@ -33,7 +40,8 @@ create policy "own usage" on public.ai_usage
 
 -- Call this from the `ai` Edge Function, with the service-role client,
 -- BEFORE calling Anthropic. Returns true = allowed, false = over quota.
-create or replace function public.check_and_increment_usage(p_owner_id uuid, p_default_limit integer default 150)
+-- The window opens on a user's first request and refills in full 7 days later.
+create or replace function public.check_and_increment_usage(p_owner_id uuid)
 returns boolean
 language plpgsql
 security definer
@@ -41,16 +49,12 @@ set search_path = public
 as $$
 declare
   v_row public.ai_usage;
-  v_current_period date := date_trunc('month', now())::date;
 begin
-  insert into public.ai_usage (owner_id, period_start, scans_used, scans_limit)
-  values (p_owner_id, v_current_period, 0, p_default_limit)
-  on conflict (owner_id) do nothing;
-
+  insert into public.ai_usage (owner_id) values (p_owner_id) on conflict (owner_id) do nothing;
   select * into v_row from public.ai_usage where owner_id = p_owner_id for update;
 
-  if v_row.period_start < v_current_period then
-    update public.ai_usage set period_start = v_current_period, scans_used = 0, updated_at = now()
+  if v_row.period_start <= now() - interval '7 days' then
+    update public.ai_usage set period_start = now(), scans_used = 0, updated_at = now()
       where owner_id = p_owner_id returning * into v_row;
   end if;
 
@@ -62,6 +66,11 @@ begin
   return true;
 end;
 $$;
+
+-- IMPORTANT: Supabase exposes public functions to every client by default. Without
+-- these lines anyone could call this directly and burn another user's quota.
+revoke execute on function public.check_and_increment_usage(uuid) from public, anon, authenticated;
+grant  execute on function public.check_and_increment_usage(uuid) to service_role;
 
 -- ─────────────────────────────────────────
 --  VERIFY: does deleting auth.users really wipe everything?

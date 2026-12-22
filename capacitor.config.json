@@ -1,0 +1,11 @@
+{
+  "appId": "com.sanjaykukreja.healthhub",
+  "appName": "HealthHub",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false
+  },
+  "ios": {
+    "contentInset": "automatic"
+  }
+}

@@ -1,0 +1,80 @@
+## HealthHub CI — builds the app without you owning a Mac.
+##
+## Prerequisite (do this locally FIRST, once — see DEPLOYMENT.md Phase 1):
+##   npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/ios
+##   npx cap add android
+##   npx cap add ios
+##   npx cap sync
+##   git add android ios && git commit -m "Add native Android/iOS projects"
+## The android/ and ios/ folders must already be committed before these
+## workflows will find anything to build — Capacitor projects are meant to be
+## checked into git, not regenerated on every CI run (regenerating would wipe
+## out the native share-sheet code from DEPLOYMENT.md Phase 3).
+##
+## Setup in Codemagic (free tier covers this): sign up at codemagic.io with
+## your GitHub login, "Add application", pick this repo — it auto-detects this
+## file. Code signing (Apple cert/provisioning profile, Android keystore) is
+## configured in the Codemagic UI under each workflow once you have a
+## developer account; until then, these workflows build unsigned debug/
+## simulator artifacts, which is enough to prove the pipeline works.
+
+workflows:
+  android-debug:
+    name: HealthHub — Android debug build
+    instance_type: linux_x2
+    max_build_duration: 30
+    environment:
+      node: 20
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+        - pattern: capacitor-wrap
+          include: true
+    scripts:
+      - name: Install npm dependencies
+        script: npm install
+      - name: Sync web assets into native project
+        script: npx cap sync android
+      - name: Build debug APK
+        script: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+    artifacts:
+      - android/app/build/outputs/**/*.apk
+
+  ios-debug:
+    name: HealthHub — iOS simulator build
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      node: 20
+      cocoapods: default
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+        - pattern: capacitor-wrap
+          include: true
+    scripts:
+      - name: Install npm dependencies
+        script: npm install
+      - name: Sync web assets into native project
+        script: npx cap sync ios
+      - name: Install CocoaPods dependencies
+        script: |
+          cd ios/App
+          pod install
+      - name: Build for simulator (no signing needed)
+        script: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace -scheme App \
+            -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+    artifacts:
+      - ios/App/build/Build/Products/**/*.app
